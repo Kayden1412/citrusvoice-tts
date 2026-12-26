@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "defaultLanguage": "English",
+  "defaultLocale": "en-US",
+  "defaultVoice": "amelia",
+  "integrationMode": "on-device-aar",
+  "aliases": [
+    {
+      "id": "alias-ereader",
+      "alias": "Calm Reader",
+      "appName": "KOReader",
+      "packageName": "org.koreader.launcher",
+      "language": "English",
+      "locale": "en-US",
+      "voice": "amelia",
+      "speed": 0.95,
+      "effectId": "audiobook-warm"
+    },
+    {
+      "id": "alias-messages",
+      "alias": "Quick Chat",
+      "appName": "Signal",
+      "packageName": "org.thoughtcrime.securesms",
+      "language": "English",
+      "locale": "en-US",
+      "voice": "oscar",
+      "speed": 1.12,
+      "effectId": "studio-clear"
+    },
+    {
+      "id": "alias-french-news",
+      "alias": "Journal Matin",
+      "appName": "Chrome",
+      "packageName": "com.android.chrome",
+      "language": "French",
+      "locale": "fr-FR",
+      "voice": "louis",
+      "speed": 1,
+      "effectId": "news-anchor"
+    },
+    {
+      "id": "alias-japanese-study",
+      "alias": "Study Partner",
+      "appName": "AnkiDroid",
+      "packageName": "com.ichi2.anki",
+      "language": "Japanese",
+      "locale": "ja-JP",
+      "voice": "haruka",
+      "speed": 0.9,
+      "effectId": "natural"
+    }
+  ]
+}

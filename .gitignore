@@ -1,0 +1,6 @@
+build/
+*.apk
+*.idsig
+*.iml
+.idea/
+.DS_Store
