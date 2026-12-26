@@ -90,7 +90,7 @@ public final class ModelDownloadActivity extends Activity {
         if (listLayout == null) return;
         listLayout.removeAllViews();
         String activeId = MesmVoices.selected(this).id;
-        for (MesmVoices.Voice spec : MesmVoices.CATALOG) {
+        for (MesmVoices.Voice spec : MesmVoices.catalog(this)) {
             boolean installed = downloader.isInstalled(spec);
             boolean active = installed && spec.id.equals(activeId);
 
@@ -136,6 +136,7 @@ public final class ModelDownloadActivity extends Activity {
                     if (busy) return;
                     if (installed) {
                         if (downloader.deleteVoice(spec)) {
+                            MesmVoices.bumpModelGeneration();
                             updateStatus("Removed " + spec.label + "."
                                     + (active ? " Active model reverted to " + MesmVoices.selected(this).label + "." : ""));
                         } else {
@@ -178,6 +179,7 @@ public final class ModelDownloadActivity extends Activity {
                 });
                 mainHandler.post(() -> {
                     busy = false;
+                    MesmVoices.bumpModelGeneration();
                     progressBar.setProgress(100);
                     updateStatus("Installed " + spec.label + ". Tap “Use this model” to switch.");
                     renderVoiceList();

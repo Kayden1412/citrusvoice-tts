@@ -35,15 +35,42 @@ public class MainActivity extends Activity {
     private TextToSpeech testTts;
     private boolean testPending;
     private final Handler statusHandler = new Handler(Looper.getMainLooper());
-    private final Runnable statusPoller = new Runnable() {
+    private String pendingStatus;
+    private boolean flushScheduled;
+    private long lastStatusUpdateAt;
+    private final Runnable statusFlush = new Runnable() {
         @Override
         public void run() {
-            if (testStatusView != null) {
-                testStatusView.setText("Engine status: " + CitrusTtsService.lastStatus);
-            }
-            statusHandler.postDelayed(this, 250);
+            flushScheduled = false;
+            applyStatus(pendingStatus);
         }
     };
+    private final CitrusTtsService.StatusListener statusListener = new CitrusTtsService.StatusListener() {
+        @Override
+        public void onStatus(final String status) {
+            statusHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    pendingStatus = status;
+                    long wait = 400L - (System.currentTimeMillis() - lastStatusUpdateAt);
+                    if (wait <= 0 || status == null || !status.contains("synthesizing")) {
+                        statusHandler.removeCallbacks(statusFlush);
+                        applyStatus(status);
+                    } else if (!flushScheduled) {
+                        flushScheduled = true;
+                        statusHandler.postDelayed(statusFlush, wait);
+                    }
+                }
+            });
+        }
+    };
+
+    private void applyStatus(String status) {
+        if (testStatusView != null && status != null) {
+            lastStatusUpdateAt = System.currentTimeMillis();
+            testStatusView.setText("Engine status: " + status);
+        }
+    }
 
     private static final String TEST_PHRASE =
             "Hello from CitrusVoice. This English voice is synthesized on your phone, even in airplane mode.";
@@ -66,12 +93,15 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         updateModelStatus();
-        statusHandler.post(statusPoller);
+        applyStatus(CitrusTtsService.lastStatus);
+        CitrusTtsService.addStatusListener(statusListener);
     }
 
     @Override
     protected void onPause() {
-        statusHandler.removeCallbacks(statusPoller);
+        CitrusTtsService.removeStatusListener(statusListener);
+        statusHandler.removeCallbacks(statusFlush);
+        flushScheduled = false;
         super.onPause();
     }
 
@@ -154,7 +184,7 @@ public class MainActivity extends Activity {
         testStatusView.setTextColor(0xFF1A1C1E);
         testStatusView.setPadding(dp(10), dp(8), dp(10), dp(8));
         testStatusView.setBackground(rounded(0xFFE8F0FE, 0xFFAECBFA));
-        testStatusView.setText("Engine status: " + CitrusTtsService.lastStatus);
+        applyStatus(CitrusTtsService.lastStatus);
         LinearLayout.LayoutParams tsp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tsp.topMargin = dp(6);
@@ -215,7 +245,7 @@ public class MainActivity extends Activity {
         TextView body = new TextView(this);
         body.setText("1. Tap “Open Text-to-Speech settings”.\n"
                 + "2. Choose CitrusVoice as the preferred engine.\n"
-                + "3. Pick a default voice (for example haruka or amelia).\n"
+                + "3. Pick a default voice (for example heart-v2f-lite or hadley).\n"
                 + "4. Return here and tap “Speak test phrase”.");
         body.setTextSize(14);
         body.setTextColor(0xFF3C4043);
@@ -265,7 +295,7 @@ public class MainActivity extends Activity {
         }
         boolean ready = MesmEngine.assetsPresent(this);
         int extra = 0;
-        for (MesmVoices.Voice v : MesmVoices.CATALOG) {
+        for (MesmVoices.Voice v : MesmVoices.catalog(this)) {
             if (!v.builtin && MesmVoices.isInstalled(v, new java.io.File(getFilesDir(), "mesm-models"))) {
                 extra++;
             }

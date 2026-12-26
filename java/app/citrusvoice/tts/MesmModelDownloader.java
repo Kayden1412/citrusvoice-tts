@@ -18,13 +18,15 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /**
  * Pure Java HTTPS-only resumable downloader for public Apache-2.0
  * mesmertech/mesm-tts ONNX voice files. No Hugging Face token is required.
- * All writes stay inside app-private filesDir/mesm-models/.
+ * Redirects are checked manually; all writes stay inside
+ * app-private filesDir/mesm-models/.
  */
 final class MesmModelDownloader {
 
     static final String BASE_URL = "https://huggingface.co/mesmertech/mesm-tts/resolve/main/";
     private static final String ALLOWED_HOST = "huggingface.co";
     private static final String ALLOWED_PREFIX = "/mesmertech/mesm-tts/resolve/main/";
+    private static final int MAX_REDIRECTS = 5;
     private static final int CONNECT_TIMEOUT_MS = 15_000;
     private static final int READ_TIMEOUT_MS = 45_000;
 
@@ -38,7 +40,7 @@ final class MesmModelDownloader {
         this.modelRoot = new File(context.getFilesDir(), "mesm-models");
         if (!this.modelRoot.exists()) {
             //noinspection ResultOfMethodCallIgnored
-            this.modelRoot.mkdirs();
+            modelRoot.mkdirs();
         }
     }
 
@@ -59,6 +61,30 @@ final class MesmModelDownloader {
         return target;
     }
 
+    /** Only huggingface.co and its HF / LFS CDN subdomains over HTTPS. */
+    private static boolean isAllowedHfHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.toLowerCase(Locale.ROOT);
+        return h.equals("huggingface.co") || h.endsWith(".huggingface.co")
+                || h.equals("hf.co") || h.endsWith(".hf.co");
+    }
+
+    private static void validateInitialUrl(URL url) throws IOException {
+        if (!"https".equalsIgnoreCase(url.getProtocol())
+                || !ALLOWED_HOST.equalsIgnoreCase(url.getHost())
+                || !url.getPath().startsWith(ALLOWED_PREFIX)) {
+            throw new IOException("Disallowed download URL");
+        }
+    }
+
+    private static void validateRedirectUrl(URL url) throws IOException {
+        if (!"https".equalsIgnoreCase(url.getProtocol()) || !isAllowedHfHost(url.getHost())) {
+            throw new IOException("Disallowed redirect host: " + url.getHost());
+        }
+    }
+
     boolean isInstalled(MesmVoices.Voice spec) {
         return MesmVoices.isInstalled(spec, modelRoot);
     }
@@ -69,7 +95,11 @@ final class MesmModelDownloader {
         }
         try {
             File f = resolveSafeFile(spec.repoPath);
-            return !f.exists() || f.delete();
+            boolean deleted = !f.exists() || f.delete();
+            if (deleted) {
+                MesmVoices.bumpModelGeneration();
+            }
+            return deleted;
         } catch (IOException e) {
             return false;
         }
@@ -81,6 +111,38 @@ final class MesmModelDownloader {
             return null;
         }
         return downloadRepoFile(spec.repoPath, spec.label, spec.sha256, cancelled, listener);
+    }
+
+    /** Opens a connection following at most MAX_REDIRECTS validated HTTPS redirects. */
+    private static HttpURLConnection openValidated(URL initial, long resumeFrom) throws IOException {
+        validateInitialUrl(initial);
+        URL current = initial;
+        for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) current.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setRequestProperty("Accept", "application/octet-stream");
+            if (resumeFrom > 0) {
+                conn.setRequestProperty("Range", "bytes=" + resumeFrom + "-");
+            }
+            int code = conn.getResponseCode();
+            if (code == HttpURLConnection.HTTP_MOVED_PERM
+                    || code == HttpURLConnection.HTTP_MOVED_TEMP
+                    || code == HttpURLConnection.HTTP_SEE_OTHER
+                    || code == 307 || code == 308) {
+                String location = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (location == null || location.isEmpty() || hop == MAX_REDIRECTS) {
+                    throw new IOException("Too many or empty redirects");
+                }
+                current = new URL(current, location);
+                validateRedirectUrl(current);
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects");
     }
 
     private File downloadRepoFile(String repoPath, String label, String expectedSha256,
@@ -99,54 +161,52 @@ final class MesmModelDownloader {
             dest.delete();
         }
 
-        String rawUrl = BASE_URL + repoPath;
-        URL url = new URL(rawUrl);
-        if (!"https".equalsIgnoreCase(url.getProtocol())
-                || !ALLOWED_HOST.equalsIgnoreCase(url.getHost())
-                || !url.getPath().startsWith(ALLOWED_PREFIX)) {
-            throw new IOException("Disallowed download URL");
-        }
-
+        URL url = new URL(BASE_URL + repoPath);
         File part = new File(dest.getPath() + ".part");
         long existing = part.isFile() ? part.length() : 0L;
+        boolean rangeRetryDone = false;
 
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setInstanceFollowRedirects(true);
-        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        conn.setReadTimeout(READ_TIMEOUT_MS);
-        conn.setRequestProperty("Accept", "application/octet-stream");
-        if (existing > 0) {
-            conn.setRequestProperty("Range", "bytes=" + existing + "-");
-        }
-
-        int code = conn.getResponseCode();
-        if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
-            conn.disconnect();
-            throw new IOException("Download failed with HTTP " + code);
-        }
-
-        boolean append = (code == HttpURLConnection.HTTP_PARTIAL && existing > 0);
-        long contentLength = conn.getContentLengthLong();
-        long total = contentLength > 0 ? (append ? existing + contentLength : contentLength) : -1L;
-        long downloaded = append ? existing : 0L;
-
-        try (InputStream in = new BufferedInputStream(conn.getInputStream());
-             FileOutputStream out = new FileOutputStream(part, append)) {
-            byte[] buf = new byte[16 * 1024];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                if (cancelled != null && cancelled.get()) {
-                    throw new IOException("Download cancelled");
-                }
-                out.write(buf, 0, n);
-                downloaded += n;
-                if (listener != null) {
-                    listener.onProgress(label, downloaded, total);
-                }
+        while (true) {
+            HttpURLConnection conn = openValidated(url, existing);
+            int code = conn.getResponseCode();
+            if (code == 416 && existing > 0 && !rangeRetryDone) {
+                // Stale .part from a previous version of the model: drop it and restart from byte 0.
+                conn.disconnect();
+                //noinspection ResultOfMethodCallIgnored
+                part.delete();
+                existing = 0L;
+                rangeRetryDone = true;
+                continue;
             }
-            out.getFD().sync();
-        } finally {
-            conn.disconnect();
+            if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+                conn.disconnect();
+                throw new IOException("Download failed with HTTP " + code);
+            }
+
+            boolean append = (code == HttpURLConnection.HTTP_PARTIAL && existing > 0);
+            long contentLength = conn.getContentLengthLong();
+            long total = contentLength > 0 ? (append ? existing + contentLength : contentLength) : -1L;
+            long downloaded = append ? existing : 0L;
+
+            try (InputStream in = new BufferedInputStream(conn.getInputStream());
+                 FileOutputStream out = new FileOutputStream(part, append)) {
+                byte[] buf = new byte[16 * 1024];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    if (cancelled != null && cancelled.get()) {
+                        throw new IOException("Download cancelled");
+                    }
+                    out.write(buf, 0, n);
+                    downloaded += n;
+                    if (listener != null) {
+                        listener.onProgress(label, downloaded, total);
+                    }
+                }
+                out.getFD().sync();
+            } finally {
+                conn.disconnect();
+            }
+            break;
         }
 
         if (expectedSha256 != null && !expectedSha256.isEmpty() && !verifySha256(part, expectedSha256)) {
@@ -161,6 +221,7 @@ final class MesmModelDownloader {
         if (!part.renameTo(dest)) {
             throw new IOException("Could not finalize downloaded model file");
         }
+        MesmVoices.bumpModelGeneration();
         return dest;
     }
 

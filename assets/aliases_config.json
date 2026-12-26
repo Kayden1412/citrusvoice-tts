@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "defaultLanguage": "English",
   "defaultLocale": "en-US",
-  "defaultVoice": "amelia",
+  "defaultVoice": "heart-v2f-lite",
   "integrationMode": "on-device-aar",
   "aliases": [
     {
@@ -12,7 +12,7 @@
       "packageName": "org.koreader.launcher",
       "language": "English",
       "locale": "en-US",
-      "voice": "amelia",
+      "voice": "hadley",
       "speed": 0.95,
       "effectId": "audiobook-warm"
     },
@@ -23,7 +23,7 @@
       "packageName": "org.thoughtcrime.securesms",
       "language": "English",
       "locale": "en-US",
-      "voice": "oscar",
+      "voice": "miles",
       "speed": 1.12,
       "effectId": "studio-clear"
     },

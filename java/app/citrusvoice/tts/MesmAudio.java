@@ -1,7 +1,6 @@
 package app.citrusvoice.tts;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -9,7 +8,8 @@ import java.util.regex.Pattern;
 /**
  * Sentence splitting, long-window splitting, natural sentence joins and
  * per-voice levelling from mesmertech/mesm-tts (Apache-2.0), ported from
- * tts.py / web/pv/flow.mjs.
+ * tts.py / web/pv/flow.mjs. Edge scanning is single-pass and allocation-light
+ * so windows can be streamed as they are synthesized.
  */
 final class MesmAudio {
 
@@ -113,13 +113,17 @@ final class MesmAudio {
             }
             float d = (float) (10.0 * Math.log10(sum / FR + 1e-12));
             db[f] = d;
-            if (d > maxDb) maxDb = d;
+            if (d > maxDb) {
+                maxDb = d;
+            }
         }
         int first = -1, last = -1;
         float threshold = maxDb - 35f;
         for (int f = 0; f < n; f++) {
             if (db[f] > threshold) {
-                if (first < 0) first = f;
+                if (first < 0) {
+                    first = f;
+                }
                 last = f;
             }
         }
@@ -129,84 +133,139 @@ final class MesmAudio {
         return new int[]{first * FR, (last + 1) * FR};
     }
 
+    /**
+     * Single-pass edge trim for consecutive audio pieces. Returns
+     * {from, to, fadeIn, fadeOut}: the usable slice is y[from..to), with a
+     * fade-in/out when the slice was shortened at that end. No array copy.
+     */
+    static int[] trimRange(float[] y, boolean first, boolean last,
+                           float gapScale, float leadKeepSeconds) {
+        int len = y.length;
+        if (gapScale == 1.0f || len == 0) {
+            return new int[]{0, len, 0, 0};
+        }
+        int[] edges = speechEdges(y);
+        int from = 0;
+        int to = len;
+        int fadeIn = 0;
+        int fadeOut = 0;
+        int lead = Math.round(leadKeepSeconds * SAMPLE_RATE);
+        if (!first) {
+            int a = edges[0];
+            if (a > lead) {
+                from = a - lead;
+                fadeIn = 1;
+            }
+        }
+        if (!last) {
+            int b = edges[1];
+            int tail = len - b;
+            int keep = (int) (tail * gapScale);
+            if (keep < tail) {
+                to = Math.min(len, b + Math.max(0, keep));
+                if (to > from) {
+                    fadeOut = 1;
+                }
+            }
+        }
+        if (to < from) {
+            to = from;
+        }
+        if (to - from < FR) {
+            fadeIn = 0;
+            fadeOut = 0;
+        }
+        return new int[]{from, to, fadeIn, fadeOut};
+    }
+
+    /** Applies levelling (gain dB + soft knee above 0.9) directly to y[from..to). */
+    static void levelInPlace(float[] y, int from, int to, float gainDb) {
+        float gain = (float) Math.pow(10.0, gainDb / 20.0);
+        for (int i = from; i < to; i++) {
+            float v = y[i] * gain;
+            float a = Math.abs(v);
+            if (a > 0.9f) {
+                double shaped = 0.9 + 0.1 * Math.tanh((a - 0.9) / 0.1);
+                v = (float) (v < 0 ? -shaped : shaped);
+            }
+            y[i] = v;
+        }
+    }
+
+    static float[] level(float[] y, float gainDb) {
+        levelInPlace(y, 0, y.length, gainDb);
+        return y;
+    }
+
+    /** Applies fade-in and/or fade-out on y[from..to) in place. */
+    static void applyFade(float[] y, int from, int to, int fadeIn, int fadeOut) {
+        int count = to - from;
+        if (count <= 0) {
+            return;
+        }
+        if (fadeIn != 0) {
+            int fl = Math.min(FR, count);
+            for (int i = 0; i < fl; i++) {
+                y[from + i] *= FADE[i];
+            }
+        }
+        if (fadeOut != 0) {
+            int fl = Math.min(FR, count);
+            for (int i = 0; i < fl; i++) {
+                y[to - fl + i] *= FADE[fl - 1 - i];
+            }
+        }
+    }
+
+    /** Copies y[from..to) to dest[start..] and applies any fade-in/out in dest. */
+    private static void copyTrimmed(float[] y, int[] trim, float[] dest, int start) {
+        int from = trim[0];
+        int to = trim[1];
+        int count = to - from;
+        if (count <= 0) {
+            return;
+        }
+        System.arraycopy(y, from, dest, start, count);
+        applyFade(dest, start, start + count, trim[2], trim[3]);
+    }
+
     static float[] join(List<float[]> parts, float gapScale, float leadKeepSeconds) {
         if (parts == null || parts.isEmpty()) {
             return new float[0];
         }
-        if (gapScale == 1.0f) {
-            int total = 0;
-            for (float[] p : parts) total += p.length;
-            float[] out = new float[total];
-            int at = 0;
-            for (float[] p : parts) {
-                System.arraycopy(p, 0, out, at, p.length);
-                at += p.length;
-            }
-            return out;
+        if (parts.size() == 1 && gapScale == 1.0f) {
+            return parts.get(0);
         }
-        int lead = Math.round(leadKeepSeconds * SAMPLE_RATE);
-        List<float[]> out = new ArrayList<>();
         int total = 0;
+        int[][] trims = new int[parts.size()][];
         for (int idx = 0; idx < parts.size(); idx++) {
-            float[] y = Arrays.copyOf(parts.get(idx), parts.get(idx).length);
-            if (idx > 0) {
-                int[] e = speechEdges(y);
-                int a = e[0];
-                if (a > lead) {
-                    y = Arrays.copyOfRange(y, a - lead, y.length);
-                    int fl = Math.min(FR, y.length);
-                    for (int i = 0; i < fl; i++) y[i] *= FADE[i];
-                }
-            }
-            int[] e2 = speechEdges(y);
-            int b = e2[1];
-            int tail = y.length - b;
-            int keep = (int) (tail * gapScale);
-            if (idx < parts.size() - 1 && keep < tail) {
-                int newLen = Math.min(y.length, b + Math.max(0, keep));
-                if (newLen >= FR) {
-                    y = Arrays.copyOf(y, newLen);
-                    for (int i = 0; i < FR; i++) {
-                        y[newLen - FR + i] *= FADE[FR - 1 - i];
-                    }
-                } else {
-                    y = Arrays.copyOf(y, newLen);
-                }
-            }
-            out.add(y);
-            total += y.length;
+            trims[idx] = trimRange(parts.get(idx), idx == 0, idx == parts.size() - 1,
+                    gapScale, leadKeepSeconds);
+            total += trims[idx][1] - trims[idx][0];
         }
         float[] joined = new float[total];
         int at = 0;
-        for (float[] p : out) {
-            System.arraycopy(p, 0, joined, at, p.length);
-            at += p.length;
+        for (int idx = 0; idx < parts.size(); idx++) {
+            copyTrimmed(parts.get(idx), trims[idx], joined, at);
+            at += trims[idx][1] - trims[idx][0];
         }
         return joined;
     }
 
-    static float[] level(float[] y, float gainDb) {
-        float gain = (float) Math.pow(10.0, gainDb / 20.0);
-        float[] out = new float[y.length];
-        for (int i = 0; i < y.length; i++) {
-            float v = y[i] * gain;
-            float a = Math.abs(v);
-            if (a <= 0.9f) {
-                out[i] = v;
-            } else {
-                double shaped = 0.9 + 0.1 * Math.tanh((a - 0.9) / 0.1);
-                out[i] = (float) (v < 0 ? -shaped : shaped);
-            }
-        }
-        return out;
-    }
-
-    static void toPcm16(float[] samples, byte[] out, int offsetSamples, int count) {
-        int b = offsetSamples * 2;
+    /**
+     * Converts count float samples starting at samples[startOffset] into
+     * little-endian PCM16 bytes starting at out[outOffsetSamples * 2].
+     */
+    static void toPcm16(float[] samples, int startOffset, byte[] out,
+                        int outOffsetSamples, int count) {
+        int b = outOffsetSamples * 2;
         for (int i = 0; i < count; i++) {
-            float v = samples[i];
-            if (v > 1f) v = 1f;
-            else if (v < -1f) v = -1f;
+            float v = samples[startOffset + i];
+            if (v > 1f) {
+                v = 1f;
+            } else if (v < -1f) {
+                v = -1f;
+            }
             short pcm = (short) Math.round(v * 32767.0);
             out[b++] = (byte) (pcm & 0xff);
             out[b++] = (byte) ((pcm >>> 8) & 0xff);

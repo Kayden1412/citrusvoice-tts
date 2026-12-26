@@ -41,7 +41,7 @@ if [ -d "$P/libs" ]; then
 fi
 CP=$SDK_JAR
 for j in "${LIB_JARS[@]}"; do CP="$CP:$j"; done
-javac --release 8 -classpath "$CP" -Xlint:-options -encoding UTF-8 -nowarn \
+javac --release 8 -classpath "$CP" -Xlint:deprecation,unchecked -Xlint:-options -encoding UTF-8 \
   -d "$OUT/classes" $(find "$P/java" "$OUT/gen" -name '*.java')
 
 echo "3/5 Dex"

@@ -2,8 +2,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="app.citrusvoice.tts">
 
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- Needed on Android 11+ to discover the device's built-in TTS engine and the aliased apps. -->
@@ -27,6 +25,7 @@
     <application
         android:allowBackup="false"
         android:extractNativeLibs="false"
+        android:usesCleartextTraffic="false"
         android:icon="@android:drawable/sym_def_app_icon"
         android:label="CitrusVoice"
         android:supportsRtl="true"

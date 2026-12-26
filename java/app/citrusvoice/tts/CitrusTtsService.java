@@ -17,7 +17,10 @@ import android.speech.tts.UtteranceProgressListener;
 import android.speech.tts.Voice;
 import android.util.Log;
 
+import ai.onnxruntime.OrtException;
+
 import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -26,6 +29,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -34,24 +38,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * CitrusVoice TextToSpeechService.
  *
- * Registers the CitrusVoice personas (haruka, amelia, oscar, louis, ...) and
- * routes each supported app to its configured language, voice and speed from
- * assets/aliases_config.json.
- *
- * Voice output is rendered through another on-device TTS engine when one is
- * installed. The upstream NeuTTS Mini 1 native runtime (neutts.aar) and its
- * model weights are not bundled in this Gradle-free build, since they require
- * large gated downloads.
+ * Exposes the real mesm-tts English voices from assets/mesm/voices.json and
+ * routes each aliased app to its configured locale, voice and speed from
+ * assets/aliases_config.json. English is synthesized on-device by MesmEngine;
+ * non-English requests fall back to another installed Android TTS engine.
  */
 public class CitrusTtsService extends TextToSpeechService {
 
     private static final String TAG = "CitrusVoice";
     private static final String ACTION_TTS_SERVICE = "android.intent.action.TTS_SERVICE";
-    private static final String DEFAULT_VOICE = "haruka";
+    private static final String DEFAULT_VOICE = MesmVoices.DEFAULT_ID;
 
-    private static final Object[][] CONFIGURED_VOICES = {
-            {"amelia", Locale.US},
-            {"oscar", Locale.UK},
+    /** Non-English voice names offered only for the installed backend TTS engine. */
+    private static final Object[][] BACKEND_VOICES = {
             {"louis", Locale.FRANCE},
             {"lena", Locale.GERMANY},
             {"carmen", new Locale("es", "ES")},
@@ -64,6 +63,21 @@ public class CitrusTtsService extends TextToSpeechService {
 
     private static final Set<String> SUPPORTED_LANGUAGES = new HashSet<>(
             Arrays.asList("en", "fr", "de", "es", "pt", "it", "zh", "ja", "ko"));
+
+    interface StatusListener {
+        void onStatus(String status);
+    }
+
+    private static final CopyOnWriteArrayList<StatusListener> STATUS_LISTENERS =
+            new CopyOnWriteArrayList<>();
+
+    static void addStatusListener(StatusListener listener) {
+        STATUS_LISTENERS.add(listener);
+    }
+
+    static void removeStatusListener(StatusListener listener) {
+        STATUS_LISTENERS.remove(listener);
+    }
 
     private final Object backendLock = new Object();
     private final Object synthesisLock = new Object();
@@ -86,6 +100,9 @@ public class CitrusTtsService extends TextToSpeechService {
         lastStatus = message;
         lastStatusAt = System.currentTimeMillis();
         Log.i(TAG, message);
+        for (StatusListener listener : STATUS_LISTENERS) {
+            listener.onStatus(message);
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -114,12 +131,15 @@ public class CitrusTtsService extends TextToSpeechService {
     @Override
     public void onDestroy() {
         stopCurrent = true;
-        if (mesmEngine != null) {
-            try {
-                mesmEngine.close();
-            } catch (Throwable ignored) {
+        // Wait for any in-flight onSynthesizeText() before closing the ONNX sessions.
+        synchronized (synthesisLock) {
+            if (mesmEngine != null) {
+                try {
+                    mesmEngine.close();
+                } catch (Throwable ignored) {
+                }
+                mesmEngine = null;
             }
-            mesmEngine = null;
         }
         synchronized (backendLock) {
             backendReady = false;
@@ -256,7 +276,7 @@ public class CitrusTtsService extends TextToSpeechService {
 
     @Override
     protected String[] onGetLanguage() {
-        return new String[]{"ja", "JP", ""};
+        return new String[]{"eng", "USA", ""};
     }
 
     @Override
@@ -266,11 +286,13 @@ public class CitrusTtsService extends TextToSpeechService {
 
     @Override
     public List<Voice> onGetVoices() {
-        List<Voice> voices = new ArrayList<>(CONFIGURED_VOICES.length);
-        for (Object[] entry : CONFIGURED_VOICES) {
-            String name = (String) entry[0];
-            Locale locale = (Locale) entry[1];
-            voices.add(new Voice(name, locale, Voice.QUALITY_HIGH,
+        List<Voice> voices = new ArrayList<>();
+        for (MesmVoices.Voice spec : MesmVoices.catalog(this)) {
+            voices.add(new Voice(spec.id, Locale.US, Voice.QUALITY_HIGH,
+                    Voice.LATENCY_VERY_LOW, false, Collections.<String>emptySet()));
+        }
+        for (Object[] entry : BACKEND_VOICES) {
+            voices.add(new Voice((String) entry[0], (Locale) entry[1], Voice.QUALITY_HIGH,
                     Voice.LATENCY_VERY_LOW, false, Collections.<String>emptySet()));
         }
         return voices;
@@ -281,7 +303,12 @@ public class CitrusTtsService extends TextToSpeechService {
         if (voiceName == null) {
             return TextToSpeech.ERROR;
         }
-        for (Object[] entry : CONFIGURED_VOICES) {
+        for (MesmVoices.Voice spec : MesmVoices.catalog(this)) {
+            if (voiceName.equalsIgnoreCase(spec.id)) {
+                return TextToSpeech.SUCCESS;
+            }
+        }
+        for (Object[] entry : BACKEND_VOICES) {
             if (voiceName.equalsIgnoreCase((String) entry[0])) {
                 return TextToSpeech.SUCCESS;
             }
@@ -298,32 +325,17 @@ public class CitrusTtsService extends TextToSpeechService {
     @Override
     public String onGetDefaultVoiceNameFor(String lang, String country, String variant) {
         String iso = normalizeLanguage(lang);
-        if (iso == null) {
-            return "amelia";
+        if (iso == null || "en".equals(iso)) {
+            return MesmVoices.selected(this).id;
         }
-        String c = normalizeCountry(country);
-        switch (iso) {
-            case "en":
-                return "GB".equals(c) ? "oscar" : "amelia";
-            case "fr":
-                return "louis";
-            case "de":
-                return "lena";
-            case "es":
-                return "carmen";
-            case "pt":
-                return "rafael";
-            case "it":
-                return "giulia";
-            case "zh":
-                return "mei";
-            case "ja":
-                return "haruka";
-            case "ko":
-                return "minji";
-            default:
-                return "amelia";
+        String defaultForBackend = "louis";
+        for (Object[] entry : BACKEND_VOICES) {
+            Locale locale = (Locale) entry[1];
+            if (normalizeLanguage(locale.getLanguage()).equals(iso)) {
+                return (String) entry[0];
+            }
         }
+        return defaultForBackend;
     }
 
     private static String describeError(Throwable t) {
@@ -342,6 +354,7 @@ public class CitrusTtsService extends TextToSpeechService {
         return sb.toString();
     }
 
+    /** Must be called while holding synthesisLock. */
     private MesmEngine getMesmEngine() {
         if (!mesmInitAttempted) {
             mesmInitAttempted = true;
@@ -358,40 +371,113 @@ public class CitrusTtsService extends TextToSpeechService {
     }
 
     /**
-     * Streams 24 kHz mono float samples through the TTS callback as PCM16.
+     * Streams mesm-tts windows directly through the TTS callback as PCM16,
+     * without buffering the whole utterance or copying each chunk into a new
+     * float array. Normal cancellation (Stop / finished callback) is silent.
      */
-    private void streamMesm(float[] samples, SynthesisCallback callback) {
-        if (callback.start(MesmAudio.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1)
-                != TextToSpeech.SUCCESS) {
-            return;
-        }
-        int maxChunk = callback.getMaxBufferSize();
-        if (maxChunk < 2) {
-            maxChunk = 4096;
-        }
-        maxChunk &= ~1;
-        if (maxChunk < 2) {
-            maxChunk = 2;
-        }
-        int samplesPerChunk = Math.max(1, maxChunk / 2);
-        byte[] pcm = new byte[samplesPerChunk * 2];
-        int offset = 0;
-        while (offset < samples.length) {
-            if (stopCurrent || callback.hasFinished()) {
-                return;
+    private boolean streamMesm(MesmEngine engine, String text, String desiredVoice,
+                               float speed, SynthesisCallback callback, long startedAt,
+                               String voiceId) throws IOException, OrtException,
+            MesmEngine.NoSpeechException {
+        final int[] maxChunkHolder = {0};
+        final byte[][] pcmHolder = {null};
+        final long[] totalSamples = {0L};
+        final boolean[] cancelled = {false};
+        final boolean[] completed = {false};
+        MesmEngine.AudioConsumer consumer = new MesmEngine.AudioConsumer() {
+            private boolean started;
+
+            @Override
+            public boolean isCancelled() {
+                return cancelled[0] || stopCurrent || callback.hasFinished();
             }
-            int count = Math.min(samplesPerChunk, samples.length - offset);
-            float[] chunk = new float[count];
-            System.arraycopy(samples, offset, chunk, 0, count);
-            MesmAudio.toPcm16(chunk, pcm, 0, count);
-            int res = callback.audioAvailable(pcm, 0, count * 2);
-            if (res != TextToSpeech.SUCCESS) {
-                callback.error();
-                return;
+
+            @Override
+            public boolean onChunk(float[] samples, int offset, int count, boolean isLast) {
+                if (isCancelled()) {
+                    cancelled[0] = true;
+                    return false;
+                }
+                if (!started) {
+                    if (callback.start(MesmAudio.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1)
+                            != TextToSpeech.SUCCESS) {
+                        cancelled[0] = true;
+                        return false;
+                    }
+                    started = true;
+                    int rawMax = callback.getMaxBufferSize();
+                    int chunk = rawMax < 2 ? 4096 : (rawMax & ~1);
+                    maxChunkHolder[0] = chunk < 2 ? 4096 : chunk;
+                    pcmHolder[0] = new byte[maxChunkHolder[0] * 2];
+                }
+                int maxChunk = maxChunkHolder[0];
+                byte[] pcm = pcmHolder[0];
+                int at = 0;
+                while (at < count) {
+                    if (isCancelled()) {
+                        cancelled[0] = true;
+                        return false;
+                    }
+                    int n = Math.min(maxChunk / 2, count - at);
+                    MesmAudio.toPcm16(samples, offset + at, pcm, 0, n);
+                    int res = callback.audioAvailable(pcm, 0, n * 2);
+                    if (res != TextToSpeech.SUCCESS) {
+                        cancelled[0] = true;
+                        return false;
+                    }
+                    totalSamples[0] += n;
+                    at += n;
+                }
+                if (isLast) {
+                    completed[0] = true;
+                    callback.done();
+                    return false;
+                }
+                return true;
             }
-            offset += count;
+        };
+        try {
+            engine.synthesizeStream(text, desiredVoice, speed, consumer);
+        } catch (Throwable t) {
+            if (completed[0]) {
+                setStatus("mesm-tts OK: voice " + voiceId + ", "
+                        + String.format(java.util.Locale.US, "%.1f", totalSamples[0] / 24000.0)
+                        + " s audio");
+                return true;
+            }
+            if (isNormalCancel(stopCurrent, callback)) {
+                return true;
+            }
+            if (startedAt >= 0 && totalSamples[0] > 0) {
+                // Audio was already delivered; cannot restart the callback on a fallback voice.
+                lastMesmIssue = "stream failed after " + (totalSamples[0] / 24000.0)
+                        + " s: " + describeError(t);
+                setStatus("mesm-tts " + lastMesmIssue);
+                Log.w(TAG, lastMesmIssue, t);
+                if (!completed[0]) {
+                    callback.done();
+                }
+                return true;
+            }
+            throw t;
         }
-        callback.done();
+        if (totalSamples[0] > 0) {
+            if (!completed[0]) {
+                completed[0] = true;
+                callback.done();
+            }
+            long ms = System.currentTimeMillis() - startedAt;
+            setStatus("mesm-tts OK: voice " + voiceId + ", "
+                    + String.format(java.util.Locale.US, "%.1f", totalSamples[0] / 24000.0)
+                    + " s audio in " + ms + " ms");
+            return true;
+        }
+        // No audio was delivered: a normal cancel needs no fallback, otherwise let caller fall back.
+        return isNormalCancel(stopCurrent, callback);
+    }
+
+    private static boolean isNormalCancel(boolean stopped, SynthesisCallback callback) {
+        return stopped || callback.hasFinished();
     }
 
     @Override
@@ -430,7 +516,7 @@ public class CitrusTtsService extends TextToSpeechService {
                 ? parseLocaleTag(alias.locale)
                 : requestLocale(request);
         if (targetLocale == null || targetLocale.getLanguage().isEmpty()) {
-            targetLocale = new Locale("ja", "JP");
+            targetLocale = Locale.US;
         }
         String desiredVoice = null;
         if (alias != null && alias.voice != null && !alias.voice.isEmpty()) {
@@ -438,7 +524,7 @@ public class CitrusTtsService extends TextToSpeechService {
         } else if (request.getVoiceName() != null && !request.getVoiceName().isEmpty()) {
             desiredVoice = request.getVoiceName();
         } else {
-            desiredVoice = DEFAULT_VOICE;
+            desiredVoice = MesmVoices.selected(this).id;
         }
         float speed;
         if (alias != null) {
@@ -465,16 +551,11 @@ public class CitrusTtsService extends TextToSpeechService {
                 MesmEngine engine = getMesmEngine();
                 if (engine != null) {
                     long t0 = System.currentTimeMillis();
+                    engine.syncModelGeneration();
                     try {
                         MesmVoices.Voice chosen = MesmVoices.resolve(desiredVoice, this);
                         setStatus("mesm-tts: synthesizing with " + chosen.id + "…");
-                        float[] samples = engine.synthesize(text, desiredVoice, speed);
-                        if (samples != null && samples.length > 0) {
-                            streamMesm(samples, callback);
-                            long ms = System.currentTimeMillis() - t0;
-                            setStatus("mesm-tts OK: voice " + chosen.id + ", "
-                                    + String.format(java.util.Locale.US, "%.1f", samples.length / 24000.0)
-                                    + " s audio in " + ms + " ms");
+                        if (streamMesm(engine, text, desiredVoice, speed, callback, t0, chosen.id)) {
                             return;
                         }
                         lastMesmIssue = "returned empty audio";
@@ -483,6 +564,9 @@ public class CitrusTtsService extends TextToSpeechService {
                         lastMesmIssue = "no pronounceable English words";
                         setStatus("mesm-tts: " + lastMesmIssue + "; trying backend TTS");
                     } catch (Throwable t) {
+                        if (isNormalCancel(stopCurrent, callback)) {
+                            return;
+                        }
                         lastMesmIssue = "synthesis failed: " + describeError(t);
                         setStatus("mesm-tts " + lastMesmIssue + "; trying backend TTS");
                         Log.w(TAG, "mesm-tts synthesis failed; trying backend TTS", t);
@@ -529,6 +613,8 @@ public class CitrusTtsService extends TextToSpeechService {
                     }
                 }
 
+                // Kept for Android versions before API 31; newer platforms call onError(String, int).
+                @SuppressWarnings("deprecation")
                 @Override
                 public void onError(String utterance) {
                     if (utteranceId.equals(utterance)) {
