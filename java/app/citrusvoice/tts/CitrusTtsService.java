@@ -518,9 +518,16 @@ public class CitrusTtsService extends TextToSpeechService {
         if (targetLocale == null || targetLocale.getLanguage().isEmpty()) {
             targetLocale = Locale.US;
         }
-        String desiredVoice = null;
+        String desiredVoice;
+        boolean english = "en".equalsIgnoreCase(targetLocale.getLanguage());
         if (alias != null && alias.voice != null && !alias.voice.isEmpty()) {
+            // Explicit per-app alias wins over the global model selection.
             desiredVoice = alias.voice;
+        } else if (english) {
+            // Android clients cache the Voice name they chose earlier and keep sending
+            // it in SynthesisRequest.getVoiceName(). The model switched in the app's
+            // switcher must win for unaliased English requests regardless of that cache.
+            desiredVoice = MesmVoices.selected(this).id;
         } else if (request.getVoiceName() != null && !request.getVoiceName().isEmpty()) {
             desiredVoice = request.getVoiceName();
         } else {
@@ -547,7 +554,7 @@ public class CitrusTtsService extends TextToSpeechService {
 
             // English speech is synthesized fully on-device with mesm-tts.
             // Non-English aliases keep routing to the device's installed TTS backend.
-            if ("en".equalsIgnoreCase(targetLocale.getLanguage())) {
+            if (english) {
                 MesmEngine engine = getMesmEngine();
                 if (engine != null) {
                     long t0 = System.currentTimeMillis();
