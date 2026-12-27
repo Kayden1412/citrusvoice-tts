@@ -343,6 +343,9 @@ public class CitrusTtsService extends TextToSpeechService {
     public List<Voice> onGetVoices() {
         List<Voice> voices = new ArrayList<>();
         for (MesmVoices.Voice spec : MesmVoices.catalog(this)) {
+            if (!spec.isRuntimeAvailable()) {
+                continue;
+            }
             voices.add(new Voice(spec.id, Locale.US, Voice.QUALITY_HIGH,
                     Voice.LATENCY_VERY_LOW, false, Collections.<String>emptySet()));
         }

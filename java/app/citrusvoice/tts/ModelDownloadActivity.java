@@ -20,7 +20,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pure Java Activity to select, download, verify, or remove public Apache-2.0
- * mesm-tts ONNX voices. Heart v2f-lite is built into the APK and cannot be removed.
+ * mesm-tts voices: Heart v2 ONNX (int8 and fp32 twins), Phonon ONNX voices and
+ * Heart v3/v4 pdn v3 models. Heart v2f-lite is built into the APK and cannot
+ * be removed. Rows are grouped and labelled by format ("ONNX", "ONNX fp32",
+ * "pdn v3"); pdn v3 rows are marked unavailable when libpdnwasm.so is missing.
  */
 public final class ModelDownloadActivity extends Activity {
 
@@ -52,8 +55,9 @@ public final class ModelDownloadActivity extends Activity {
         statusText.setTextSize(14f);
         statusText.setPadding(0, dp(6), 0, dp(10));
         root.addView(statusText);
-        updateStatus("Heart v2f-lite is built in and works offline. Extra voices are public ONNX files "
-                + "from huggingface.co/mesmertech/mesm-tts (no token needed).");
+        updateStatus("Heart v2f-lite is built in and works offline. Extra voices are public ONNX and "
+                + "pdn v3 files from huggingface.co/mesmertech/mesm-tts (no token needed). "
+                + "pdn v3 models need the bundled native WASM runtime.");
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
@@ -90,9 +94,29 @@ public final class ModelDownloadActivity extends Activity {
         if (listLayout == null) return;
         listLayout.removeAllViews();
         String activeId = MesmVoices.selected(this).id;
+        String currentFormat = null;
         for (MesmVoices.Voice spec : MesmVoices.catalog(this)) {
             boolean installed = downloader.isInstalled(spec);
-            boolean active = installed && spec.id.equals(activeId);
+            boolean runtimeOk = spec.isRuntimeAvailable();
+            boolean active = installed && runtimeOk && spec.id.equals(activeId);
+
+            if (!spec.formatLabel.equals(currentFormat)) {
+                currentFormat = spec.formatLabel;
+                TextView section = new TextView(this);
+                if ("ONNX".equals(currentFormat)) {
+                    section.setText("ONNX models (compact int8)");
+                } else if ("ONNX fp32".equals(currentFormat)) {
+                    section.setText("ONNX fp32 models (full precision, larger)");
+                } else {
+                    section.setText("pdn v3 models (WebAssembly runtime)"
+                            + (PdnV3Engine.isRuntimeAvailable() ? "" : " — runtime missing"));
+                }
+                section.setTextSize(13f);
+                section.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+                section.setTextColor(0xFF5F6368);
+                section.setPadding(0, dp(12), 0, dp(2));
+                listLayout.addView(section);
+            }
 
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.VERTICAL);
@@ -100,10 +124,14 @@ public final class ModelDownloadActivity extends Activity {
 
             TextView label = new TextView(this);
             String mb = String.format(Locale.US, "%.1f MB", spec.approxBytes / 1_000_000.0);
-            String state = active ? " (active)" : (spec.builtin ? " (built in)"
+            String state = !runtimeOk ? " (unavailable: runtime missing)"
+                    : active ? " (active)" : (spec.builtin ? " (built in)"
                     : (installed ? " (installed)" : ""));
-            label.setText(spec.label + "  •  " + mb + state);
+            label.setText(spec.label + "  •  " + spec.formatLabel + "  •  " + mb + state);
             label.setTextSize(14f);
+            if (!runtimeOk) {
+                label.setTextColor(0xFF80868B);
+            }
             row.addView(label);
 
             LinearLayout actions = new LinearLayout(this);
@@ -116,9 +144,9 @@ public final class ModelDownloadActivity extends Activity {
 
             if (installed) {
                 Button useBtn = new Button(this);
-                useBtn.setText(active ? "Active" : "Use this model");
+                useBtn.setText(active ? "Active" : (runtimeOk ? "Use this model" : "Unavailable"));
                 useBtn.setAllCaps(false);
-                useBtn.setEnabled(!active && !busy);
+                useBtn.setEnabled(!active && !busy && runtimeOk);
                 useBtn.setOnClickListener(v -> {
                     if (busy || !MesmVoices.select(this, spec.id)) return;
                     updateStatus("Switched to " + spec.label + ". New English speech uses this model.");
@@ -129,9 +157,9 @@ public final class ModelDownloadActivity extends Activity {
 
             if (!spec.builtin) {
                 Button action = new Button(this);
-                action.setText(installed ? "Remove" : "Download");
+                action.setText(installed ? "Remove" : (runtimeOk ? "Download" : "Unavailable"));
                 action.setAllCaps(false);
-                action.setEnabled(!busy);
+                action.setEnabled(!busy && (installed || runtimeOk));
                 action.setOnClickListener(v -> {
                     if (busy) return;
                     if (installed) {

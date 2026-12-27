@@ -17,8 +17,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pure Java HTTPS-only resumable downloader for public Apache-2.0
- * mesmertech/mesm-tts ONNX voice files. No Hugging Face token is required.
- * Redirects are checked manually; all writes stay inside
+ * mesmertech/mesm-tts model files (Heart/Phonon ONNX graphs including the
+ * fp32 *_noint8.onnx twins, and Heart v3/v4 pdn v3 bundles). No Hugging Face
+ * token is required. Redirects are checked manually; all writes stay inside
  * app-private filesDir/mesm-models/.
  */
 final class MesmModelDownloader {
@@ -51,6 +52,10 @@ final class MesmModelDownloader {
     File resolveSafeFile(String repoPath) throws IOException {
         if (repoPath == null || repoPath.isEmpty() || repoPath.contains("..") || repoPath.startsWith("/")) {
             throw new IOException("Invalid model path: " + repoPath);
+        }
+        String lower = repoPath.toLowerCase(Locale.ROOT);
+        if (!lower.endsWith(".onnx") && !lower.endsWith(".pdn")) {
+            throw new IOException("Unsupported model file type: " + repoPath);
         }
         File target = new File(modelRoot, repoPath.replace('/', File.separatorChar));
         String rootCanonical = modelRoot.getCanonicalPath() + File.separator;

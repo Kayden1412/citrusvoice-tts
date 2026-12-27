@@ -63,12 +63,14 @@ final class MesmEngine implements AutoCloseable {
     }
 
     private static final class CachedSession {
-        final OrtSession session;
+        final OrtSession ort;
+        final PdnV3Engine pdn;
         final long fileLength;
         final long lastModified;
 
-        CachedSession(OrtSession session, long fileLength, long lastModified) {
-            this.session = session;
+        CachedSession(OrtSession ort, PdnV3Engine pdn, long fileLength, long lastModified) {
+            this.ort = ort;
+            this.pdn = pdn;
             this.fileLength = fileLength;
             this.lastModified = lastModified;
         }
@@ -93,7 +95,7 @@ final class MesmEngine implements AutoCloseable {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, CachedSession> eldest) {
                     if (size() > MAX_CACHED_SESSIONS) {
-                        closeQuietly(eldest.getValue().session);
+                        closeSession(eldest.getValue());
                         return true;
                     }
                     return false;
@@ -218,6 +220,19 @@ final class MesmEngine implements AutoCloseable {
         }
     }
 
+    private static void closeSession(CachedSession cached) {
+        if (cached == null) {
+            return;
+        }
+        closeQuietly(cached.ort);
+        if (cached.pdn != null) {
+            try {
+                cached.pdn.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /** Reopens sessions if a voice file was deleted or re-downloaded anywhere in the app. */
     synchronized void syncModelGeneration() {
         int current = MesmVoices.modelGeneration();
@@ -229,13 +244,12 @@ final class MesmEngine implements AutoCloseable {
 
     /** Closes the cached session for a single voice (e.g. after a download error). */
     synchronized void evict(String voiceId) {
-        CachedSession cached = sessions.remove(voiceId);
-        closeQuietly(cached != null ? cached.session : null);
+        closeSession(sessions.remove(voiceId));
     }
 
     private void clearSessions() {
         for (CachedSession cached : sessions.values()) {
-            closeQuietly(cached.session);
+            closeSession(cached);
         }
         sessions.clear();
     }
@@ -262,22 +276,45 @@ final class MesmEngine implements AutoCloseable {
         return env.createSession(modelFile.getAbsolutePath(), opts);
     }
 
-    private OrtSession sessionFor(MesmVoices.Voice voice) throws IOException, OrtException {
+    private CachedSession sessionFor(MesmVoices.Voice voice) throws IOException, OrtException {
         syncModelGeneration();
         long[] sig = fileSignature(voice);
         CachedSession cached = sessions.get(voice.id);
-        if (cached != null && cached.fileLength == sig[0] && cached.lastModified == sig[1]) {
-            return cached.session;
+        boolean sameKind = cached != null && (voice.isPdnV3() ? cached.pdn != null : cached.ort != null);
+        if (cached != null && sameKind && cached.fileLength == sig[0] && cached.lastModified == sig[1]) {
+            return cached;
         }
         if (cached != null) {
             sessions.remove(voice.id);
-            closeQuietly(cached.session);
+            closeSession(cached);
         }
         // Verify presence before creating options so a missing file is never retried.
         if (!voice.builtin) {
             File modelFile = MesmVoices.modelFile(voice, modelRoot);
             if (!modelFile.isFile() || modelFile.length() == 0) {
                 throw new IOException("voice model not installed: " + voice.id);
+            }
+        }
+        if (voice.isPdnV3()) {
+            if (!PdnV3Engine.isRuntimeAvailable()) {
+                throw new IOException("pdn v3 runtime unavailable: "
+                        + PdnV3Engine.unavailableReason());
+            }
+            File modelFile = MesmVoices.modelFile(voice, modelRoot);
+            PdnV3Engine pdn = null;
+            try {
+                pdn = new PdnV3Engine(appContext, modelFile);
+                CachedSession opened = new CachedSession(null, pdn, sig[0], sig[1]);
+                sessions.put(voice.id, opened);
+                return opened;
+            } catch (IOException | RuntimeException e) {
+                if (pdn != null) {
+                    try {
+                        pdn.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                throw e;
             }
         }
         boolean noOpt = voice.noOptByDefault || noOptVoiceIds.contains(voice.id);
@@ -304,8 +341,9 @@ final class MesmEngine implements AutoCloseable {
                 opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
                 session = openSession(voice, opts);
             }
-            sessions.put(voice.id, new CachedSession(session, sig[0], sig[1]));
-            return session;
+            CachedSession opened = new CachedSession(session, null, sig[0], sig[1]);
+            sessions.put(voice.id, opened);
+            return opened;
         } finally {
             opts.close();
         }
@@ -344,7 +382,7 @@ final class MesmEngine implements AutoCloseable {
             }
         };
 
-        OrtSession session = null;
+        CachedSession session = null;
         boolean sessionOpen = false;
         boolean firstWindow = true;
         boolean anyWindow = false;
@@ -377,7 +415,7 @@ final class MesmEngine implements AutoCloseable {
                             session = sessionFor(activeVoice);
                             sessionOpen = true;
                         }
-                        raw = runWindow(session, ids, effSpeed);
+                        raw = runWindow(session, activeVoice, ids, effSpeed);
                         break;
                     } catch (IOException | OrtException | RuntimeException e) {
                         if (activeVoice.builtin || audioDelivered[0] || consumer.isCancelled()) {
@@ -420,7 +458,15 @@ final class MesmEngine implements AutoCloseable {
         }
     }
 
-    private float[] runWindow(OrtSession session, int[] ids, float speed) throws OrtException {
+    private float[] runWindow(CachedSession session, MesmVoices.Voice voice, int[] ids, float speed)
+            throws OrtException {
+        if (voice.isPdnV3()) {
+            return session.pdn.synthesize(ids, speed);
+        }
+        return runOnnxWindow(session.ort, ids, speed);
+    }
+
+    private float[] runOnnxWindow(OrtSession session, int[] ids, float speed) throws OrtException {
         if (speedTensor == null || Float.compare(speed, speedTensorValue) != 0) {
             if (speedTensor != null) {
                 inputTensors.remove("speed");

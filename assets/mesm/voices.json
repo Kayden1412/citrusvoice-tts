@@ -159,7 +159,7 @@
        "path": "web/v3/models/v3.pdn",
        "bytes": 929992,
        "brotli_bytes": 642465,
-       "sha256": "705a48aaebed4f3631f2975a004d55d3574e5c9af74f99e4a2769c424d96c3c8"
+       "sha256": "b851978ac240b355025d6d5279e84a2c96d3e1c052eec6d5bac17241ec8e91a0"
       }
      ],
      "speed": {
@@ -190,7 +190,7 @@
        "path": "web/v3/models/v4.pdn",
        "bytes": 578376,
        "brotli_bytes": 403157,
-       "sha256": "07dceb6b2623ad8efe23c3967349e85d518a38a2841b2d447c1c7bebb83e8621"
+       "sha256": "c37f44845a56fc5a2e5069b430afac4dd7fa8634dd94a6e701152f34f010c001"
       }
      ],
      "speed": {

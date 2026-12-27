@@ -18,14 +18,21 @@ import java.util.concurrent.atomic.AtomicInteger;
 /**
  * Catalog of public mesmertech/mesm-tts voices (Apache-2.0), loaded from
  * assets/mesm/voices.json so metadata has one source of truth. Heart v2f-lite
- * ships inside the APK; every other Heart v2 ONNX model and Phonon (pv) voice
- * can be downloaded from Hugging Face into app-private storage by
- * MesmModelDownloader. Heart v3/v4 exist only as .pdn web bundles, not ONNX.
+ * ships inside the APK; every other Heart v2 ONNX model (including the fp32
+ * *_noint8.onnx twins), Heart v3/v4 pdn models and Phonon (pv) voices can be
+ * downloaded from Hugging Face into app-private storage by MesmModelDownloader.
+ * pdn v3 voices need the bundled native libpdnwasm.so runtime; when it is
+ * absent they are marked unavailable and never selected.
  */
 final class MesmVoices {
 
     static final String DEFAULT_ID = "heart-v2f-lite";
     static final String DEFAULT_REPO_PATH = "onnx/heart/v2f_lite.onnx";
+
+    enum Backend {
+        ONNX,
+        PDN_V3
+    }
 
     private static final String CATALOG_ASSET = "mesm/voices.json";
     private static final String PREFS_NAME = "citrusvoice_prefs";
@@ -46,10 +53,13 @@ final class MesmVoices {
         final boolean builtin;
         /** Phonon (pv) ONNX graphs hit an ORT 1.21 fusion bug; load them with NO_OPT. */
         final boolean noOptByDefault;
+        final Backend backend;
+        /** Shown in the model list: "ONNX", "ONNX fp32" or "pdn v3". */
+        final String formatLabel;
 
         Voice(String id, String label, String repoPath, String sha256, long approxBytes,
               float gainDb, float gapScale, float leadKeepSeconds, boolean builtin,
-              boolean noOptByDefault) {
+              boolean noOptByDefault, Backend backend) {
             this.id = id;
             this.label = label;
             this.repoPath = repoPath;
@@ -61,6 +71,18 @@ final class MesmVoices {
             this.leadKeepSeconds = leadKeepSeconds;
             this.builtin = builtin;
             this.noOptByDefault = noOptByDefault;
+            this.backend = backend;
+            this.formatLabel = backend == Backend.PDN_V3 ? "pdn v3"
+                    : (repoPath.endsWith("_noint8.onnx") ? "ONNX fp32" : "ONNX");
+        }
+
+        boolean isPdnV3() {
+            return backend == Backend.PDN_V3;
+        }
+
+        /** pdn v3 voices require the bundled native WASM runtime; ONNX voices do not. */
+        boolean isRuntimeAvailable() {
+            return backend != Backend.PDN_V3 || PdnV3Engine.isRuntimeAvailable();
         }
     }
 
@@ -87,7 +109,7 @@ final class MesmVoices {
                     out.write(buf, 0, n);
                 }
             }
-            Object root = new MiniJson(new String(out.toByteArray(), StandardCharsets.UTF_8)).parse();
+            Object root = new MesmJson(new String(out.toByteArray(), StandardCharsets.UTF_8)).parse();
             Object voicesObj = asMap(root).get("voices");
             if (!(voicesObj instanceof Map)) {
                 throw new IOException("voices.json has no voices object");
@@ -95,7 +117,7 @@ final class MesmVoices {
             Map<String, Object> voices = asMap(voicesObj);
             List<Voice> result = new ArrayList<>();
 
-            // Heart v2 ONNX models first (built-in default, then the two optional ones).
+            // Heart v2 ONNX models first (built-in default, then the two optional int8 ones).
             Map<String, Object> heart = asMap(voices.get("heart"));
             float heartGain = num(heart.get("gain_db"), 2.4f);
             Map<String, Object> heartModels = asMap(heart.get("models"));
@@ -106,14 +128,18 @@ final class MesmVoices {
                     continue;
                 }
                 String onnxPath = str(model.get("onnx"));
-                Map<String, Object> fileInfo = findOnnxFile(model.get("files"), onnxPath);
+                if (onnxPath.isEmpty()) {
+                    continue;
+                }
+                Map<String, Object> fileInfo = findFile(model.get("files"), onnxPath, ".onnx");
                 boolean builtin = DEFAULT_REPO_PATH.equals(onnxPath);
-                String id = "heart-" + modelKey.replace('_', '-');
-                String label = "Heart " + modelKey.replace('_', '-') + " (US female"
+                String name = modelKey.replace('_', '-');
+                String id = "heart-" + name;
+                String label = "Heart " + name + " (US female"
                         + (builtin ? ", built-in" : "") + ")";
                 result.add(new Voice(id, label, onnxPath,
                         str(fileInfo.get("sha256")), (long) num(fileInfo.get("bytes"), 0),
-                        heartGain, 1.0f, 0.02f, builtin, false));
+                        heartGain, 1.0f, 0.02f, builtin, false, Backend.ONNX));
             }
 
             // Phonon (pv) voices, in the order listed by voices.json.
@@ -126,7 +152,7 @@ final class MesmVoices {
                 if (onnxPath.isEmpty()) {
                     continue;
                 }
-                Map<String, Object> fileInfo = findOnnxFile(x.get("files"), onnxPath);
+                Map<String, Object> fileInfo = findFile(x.get("files"), onnxPath, ".onnx");
                 Map<String, Object> join = asMap(x.get("join"));
                 String accent = str(x.get("accent")).toUpperCase(Locale.ROOT);
                 String gender = str(x.get("gender"));
@@ -141,8 +167,49 @@ final class MesmVoices {
                         num(x.get("gain_db"), 0f),
                         num(join.get("gap_scale"), 1.0f),
                         num(join.get("lead_keep_s"), 0.02f),
-                        false, isPv));
+                        false, isPv, Backend.ONNX));
             }
+
+            // Heart v2 fp32-compute ONNX twins (*_noint8.onnx), downloadable.
+            for (String modelKey : heartOrder) {
+                Map<String, Object> model = asMap(heartModels.get(modelKey));
+                if (model.isEmpty()) {
+                    continue;
+                }
+                String fp32Path = str(model.get("onnx_fp32_compute"));
+                if (fp32Path.isEmpty()) {
+                    continue;
+                }
+                Map<String, Object> fileInfo = findFile(model.get("files"), fp32Path, "_noint8.onnx");
+                String name = modelKey.replace('_', '-');
+                String id = "heart-" + name + "-fp32";
+                String label = "Heart " + name + " (US female, fp32)";
+                result.add(new Voice(id, label, fp32Path,
+                        str(fileInfo.get("sha256")), (long) num(fileInfo.get("bytes"), 0),
+                        heartGain, 1.0f, 0.02f, false, false, Backend.ONNX));
+            }
+
+            // Heart v3 pdn WebAssembly models (newest first: v4, v3, v2g_v3).
+            Map<String, Object> v3Models = asMap(heart.get("v3_models"));
+            String[] v3Order = {"v4", "v3", "v2g_v3"};
+            for (String modelKey : v3Order) {
+                Map<String, Object> model = asMap(v3Models.get(modelKey));
+                if (model.isEmpty()) {
+                    continue;
+                }
+                String pdnPath = str(model.get("pdn"));
+                if (pdnPath.isEmpty()) {
+                    continue;
+                }
+                Map<String, Object> fileInfo = findFile(model.get("files"), pdnPath, ".pdn");
+                String name = modelKey.replace('_', '-');
+                String id = "heart-" + name;
+                String label = "Heart " + name + " (US female)";
+                result.add(new Voice(id, label, pdnPath,
+                        str(fileInfo.get("sha256")), (long) num(fileInfo.get("bytes"), 0),
+                        heartGain, 1.0f, 0.02f, false, false, Backend.PDN_V3));
+            }
+
             if (result.isEmpty()) {
                 throw new IOException("voices.json produced an empty catalog");
             }
@@ -153,17 +220,18 @@ final class MesmVoices {
         }
     }
 
-    private static Map<String, Object> findOnnxFile(Object filesObj, String onnxPath) {
+    private static Map<String, Object> findFile(Object filesObj, String wantedPath,
+                                                String fallbackSuffix) {
         if (filesObj instanceof List) {
             for (Object item : (List<?>) filesObj) {
                 Map<String, Object> file = asMap(item);
-                if (onnxPath.equals(str(file.get("path")))) {
+                if (wantedPath.equals(str(file.get("path")))) {
                     return file;
                 }
             }
             for (Object item : (List<?>) filesObj) {
                 Map<String, Object> file = asMap(item);
-                if (str(file.get("path")).endsWith(".onnx")) {
+                if (str(file.get("path")).endsWith(fallbackSuffix)) {
                     return file;
                 }
             }
@@ -187,147 +255,10 @@ final class MesmVoices {
         return fallback;
     }
 
-    /** Minimal JSON reader for the local voices.json asset (no external dependency). */
-    private static final class MiniJson {
-        private final String s;
-        private int i;
-
-        MiniJson(String s) {
-            this.s = s;
-        }
-
-        Object parse() {
-            skipWs();
-            Object v = value();
-            skipWs();
-            return v;
-        }
-
-        private Object value() {
-            skipWs();
-            if (i >= s.length()) {
-                return null;
-            }
-            char c = s.charAt(i);
-            if (c == '{') {
-                return object();
-            }
-            if (c == '[') {
-                return array();
-            }
-            if (c == '"') {
-                return string();
-            }
-            if (c == 't' && s.startsWith("true", i)) {
-                i += 4;
-                return Boolean.TRUE;
-            }
-            if (c == 'f' && s.startsWith("false", i)) {
-                i += 5;
-                return Boolean.FALSE;
-            }
-            if (c == 'n' && s.startsWith("null", i)) {
-                i += 4;
-                return null;
-            }
-            int start = i;
-            while (i < s.length() && "-+.eE0123456789".indexOf(s.charAt(i)) >= 0) {
-                i++;
-            }
-            String token = s.substring(start, i);
-            if (token.isEmpty()) {
-                throw new IllegalArgumentException("Bad JSON at " + i);
-            }
-            if (token.indexOf('.') >= 0 || token.indexOf('e') >= 0 || token.indexOf('E') >= 0) {
-                return Double.valueOf(token);
-            }
-            return Long.valueOf(token);
-        }
-
-        private Map<String, Object> object() {
-            Map<String, Object> map = new HashMap<>();
-            i++; // '{'
-            skipWs();
-            while (i < s.length() && s.charAt(i) != '}') {
-                skipWs();
-                String key = string();
-                skipWs();
-                if (i < s.length() && s.charAt(i) == ':') {
-                    i++;
-                }
-                map.put(key, value());
-                skipWs();
-                if (i < s.length() && s.charAt(i) == ',') {
-                    i++;
-                }
-            }
-            if (i < s.length()) {
-                i++; // '}'
-            }
-            return map;
-        }
-
-        private List<Object> array() {
-            List<Object> list = new ArrayList<>();
-            i++; // '['
-            skipWs();
-            while (i < s.length() && s.charAt(i) != ']') {
-                list.add(value());
-                skipWs();
-                if (i < s.length() && s.charAt(i) == ',') {
-                    i++;
-                }
-            }
-            if (i < s.length()) {
-                i++; // ']'
-            }
-            return list;
-        }
-
-        private String string() {
-            StringBuilder sb = new StringBuilder();
-            if (i < s.length() && s.charAt(i) == '"') {
-                i++;
-            }
-            while (i < s.length()) {
-                char c = s.charAt(i++);
-                if (c == '"') {
-                    break;
-                }
-                if (c == '\\' && i < s.length()) {
-                    char e = s.charAt(i++);
-                    switch (e) {
-                        case 'n': sb.append('\n'); break;
-                        case 'r': sb.append('\r'); break;
-                        case 't': sb.append('\t'); break;
-                        case 'b': sb.append('\b'); break;
-                        case 'f': sb.append('\f'); break;
-                        case 'u':
-                            if (i + 4 <= s.length()) {
-                                sb.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
-                                i += 4;
-                            }
-                            break;
-                        default: sb.append(e);
-                    }
-                } else {
-                    sb.append(c);
-                }
-            }
-            return sb.toString();
-        }
-
-        private void skipWs() {
-            while (i < s.length() && Character.isWhitespace(s.charAt(i))) {
-                i++;
-            }
-        }
-    }
-
     private MesmVoices() {
     }
 
-    /** Incremented whenever a model file is deleted or replaced so cached ONNX sessions are reopened. */
+    /** Incremented whenever a model file is deleted or replaced so cached sessions are reopened. */
     static void bumpModelGeneration() {
         MODEL_GENERATION.incrementAndGet();
     }
@@ -351,11 +282,15 @@ final class MesmVoices {
     static Voice defaultVoice() {
         return new Voice(DEFAULT_ID, "Heart v2f-lite (US female, built-in)", DEFAULT_REPO_PATH,
                 "35a9dd81e2ac0d52e14786a35935f6e4183dc9dd3b63b168831be2eefba5121d",
-                2642629L, 2.4f, 1.0f, 0.02f, true, false);
+                2642629L, 2.4f, 1.0f, 0.02f, true, false, Backend.ONNX);
     }
 
     static File modelRoot(Context context) {
         return new File(context.getFilesDir(), "mesm-models");
+    }
+
+    private static boolean isUsable(Voice v, File modelRoot) {
+        return v != null && isInstalled(v, modelRoot) && v.isRuntimeAvailable();
     }
 
     /** The model/voice the user picked in the switcher, or built-in Heart v2f-lite by default. */
@@ -367,19 +302,17 @@ final class MesmVoices {
             chosen = byId(prefs.getString(KEY_SELECTED_VOICE, DEFAULT_ID), context);
         } catch (Throwable ignored) {
         }
-        if (chosen == null) {
-            chosen = defaultVoice();
-        }
-        if (!isInstalled(chosen, modelRoot(context))) {
+        File root = modelRoot(context);
+        if (!isUsable(chosen, root)) {
             chosen = defaultVoice();
         }
         return chosen;
     }
 
-    /** Persists the active English model; returns false if it is not installed. */
+    /** Persists the active English model; returns false if it is not installed or runnable. */
     static boolean select(Context context, String id) {
         Voice v = byId(id, context);
-        if (v == null || !isInstalled(v, modelRoot(context))) {
+        if (!isUsable(v, modelRoot(context))) {
             return false;
         }
         context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -395,11 +328,11 @@ final class MesmVoices {
     static Voice resolve(String requestedVoice, Context context) {
         File modelRoot = modelRoot(context);
         Voice v = byId(requestedVoice, context);
-        if (v != null && isInstalled(v, modelRoot)) {
+        if (isUsable(v, modelRoot)) {
             return v;
         }
         Voice chosen = selected(context);
-        return isInstalled(chosen, modelRoot) ? chosen : defaultVoice();
+        return isUsable(chosen, modelRoot) ? chosen : defaultVoice();
     }
 
     static boolean isInstalled(Voice v, File modelRoot) {
