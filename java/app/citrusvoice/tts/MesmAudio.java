@@ -41,7 +41,7 @@ final class MesmAudio {
         int start = 0;
         while (br.find()) {
             int ms = br.start();
-            if (ms > 0 && END.matcher(t.substring(0, ms)).find()) {
+            if (ms > 0 && END.matcher(t).region(start, ms).find()) {
                 pieces.add(t.substring(start, ms));
                 start = br.end();
             }
@@ -102,8 +102,8 @@ final class MesmAudio {
         if (n == 0) {
             return new int[]{0, y.length};
         }
-        float[] db = new float[n];
-        float maxDb = Float.NEGATIVE_INFINITY;
+        float[] energy = new float[n];
+        float maxE = 0f;
         for (int f = 0; f < n; f++) {
             double sum = 0;
             int base = f * FR;
@@ -111,16 +111,17 @@ final class MesmAudio {
                 float v = y[base + i];
                 sum += (double) v * v;
             }
-            float d = (float) (10.0 * Math.log10(sum / FR + 1e-12));
-            db[f] = d;
-            if (d > maxDb) {
-                maxDb = d;
+            float e = (float) (sum / FR);
+            energy[f] = e;
+            if (e > maxE) {
+                maxE = e;
             }
         }
         int first = -1, last = -1;
-        float threshold = maxDb - 35f;
+        // 35 dB below the loudest frame -> linear mean-square threshold.
+        float threshold = maxE * 0.000316227766f;
         for (int f = 0; f < n; f++) {
-            if (db[f] > threshold) {
+            if (energy[f] > threshold) {
                 if (first < 0) {
                     first = f;
                 }
@@ -178,9 +179,8 @@ final class MesmAudio {
         return new int[]{from, to, fadeIn, fadeOut};
     }
 
-    /** Applies levelling (gain dB + soft knee above 0.9) directly to y[from..to). */
-    static void levelInPlace(float[] y, int from, int to, float gainDb) {
-        float gain = (float) Math.pow(10.0, gainDb / 20.0);
+    /** Applies levelling (linear gain + soft knee above 0.9) directly to y[from..to). */
+    static void levelInPlace(float[] y, int from, int to, float gain) {
         for (int i = from; i < to; i++) {
             float v = y[i] * gain;
             float a = Math.abs(v);
@@ -193,7 +193,7 @@ final class MesmAudio {
     }
 
     static float[] level(float[] y, float gainDb) {
-        levelInPlace(y, 0, y.length, gainDb);
+        levelInPlace(y, 0, y.length, (float) Math.pow(10.0, gainDb / 20.0));
         return y;
     }
 

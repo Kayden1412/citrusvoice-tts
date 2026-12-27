@@ -33,6 +33,13 @@ public final class G2pCheck {
                         "Hello world, this is a normal English sentence."));
         assertEqual("未知の単語", "", g2p.g2p("未知の単語"));
         assertEqual("日本語 only", "ˈOnli", g2p.g2p("日本語 only"));
+        assertEqual("1945-1960", "nˌIntˈin fˈɔɹTi fˈIv tə nˌIntˈin sˈɪksti",
+                g2p.g2p("1945-1960"));
+        assertEqual("1945–1960", "nˌIntˈin fˈɔɹTi fˈIv tə nˌIntˈin sˈɪksti",
+                g2p.g2p("1945–1960"));
+        assertEqual("10-20", "tˈɛn tə twˈɛnti", g2p.g2p("10-20"));
+        assertEqual("citrusvoice-tts", "sˌɪtɹəsvˈYstitiˌɛs", g2p.g2p("citrusvoice-tts"));
+        assertEqual("-5", "mˈInəs fˈIv", g2p.g2p("-5"));
 
         System.out.println("G2P checks passed.");
     }

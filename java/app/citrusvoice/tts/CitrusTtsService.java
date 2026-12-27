@@ -92,6 +92,8 @@ public class CitrusTtsService extends TextToSpeechService {
     private String backendPackage;
     private MesmEngine mesmEngine;
     private boolean mesmInitAttempted;
+    private Thread mesmPrewarmThread;
+    private volatile boolean destroyed;
     /** Per-utterance generation tokens: only the currently active utterance can be cancelled. */
     private final AtomicLong utteranceSeq = new AtomicLong(0L);
     private final AtomicLong activeUtteranceSeq = new AtomicLong(0L);
@@ -131,6 +133,7 @@ public class CitrusTtsService extends TextToSpeechService {
             }
         }
         initBackend();
+        startMesmPrewarm();
     }
 
     private void cancelActiveUtterance() {
@@ -140,8 +143,41 @@ public class CitrusTtsService extends TextToSpeechService {
         }
     }
 
+    private void startMesmPrewarm() {
+        destroyed = false;
+        Thread thread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND);
+                synchronized (synthesisLock) {
+                    if (destroyed) {
+                        return;
+                    }
+                    MesmEngine engine = getMesmEngine();
+                    if (engine == null) {
+                        return;
+                    }
+                    try {
+                        MesmVoices.Voice selected = MesmVoices.selected(CitrusTtsService.this);
+                        engine.prewarm(selected);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "mesm-tts prewarm failed", t);
+                    }
+                }
+            }
+        }, "mesm-prewarm");
+        mesmPrewarmThread = thread;
+        thread.start();
+    }
+
     @Override
     public void onDestroy() {
+        destroyed = true;
+        Thread prewarm = mesmPrewarmThread;
+        mesmPrewarmThread = null;
+        if (prewarm != null) {
+            prewarm.interrupt();
+        }
         cancelActiveUtterance();
         // Wait for any in-flight onSynthesizeText() before closing the ONNX sessions.
         synchronized (synthesisLock) {
@@ -151,6 +187,13 @@ public class CitrusTtsService extends TextToSpeechService {
                 } catch (Throwable ignored) {
                 }
                 mesmEngine = null;
+            }
+        }
+        if (prewarm != null && prewarm != Thread.currentThread()) {
+            try {
+                prewarm.join(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             }
         }
         synchronized (backendLock) {
@@ -368,6 +411,9 @@ public class CitrusTtsService extends TextToSpeechService {
 
     /** Must be called while holding synthesisLock. */
     private MesmEngine getMesmEngine() {
+        if (destroyed) {
+            return null;
+        }
         if (!mesmInitAttempted) {
             mesmInitAttempted = true;
             try {

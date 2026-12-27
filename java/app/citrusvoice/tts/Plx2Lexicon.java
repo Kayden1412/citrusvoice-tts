@@ -3,6 +3,7 @@ package app.citrusvoice.tts;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -53,8 +54,20 @@ final class Plx2Lexicon {
     private final boolean loCap;
     private final CompactG2P nn;
 
-    private final Map<Integer, Block> bcache = new HashMap<>();
-    private final Map<String, Object> rcache = new HashMap<>();
+    private final Map<Integer, Block> bcache =
+            new LinkedHashMap<Integer, Block>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Integer, Block> eldest) {
+                    return size() > 512;
+                }
+            };
+    private final Map<String, Object> rcache =
+            new LinkedHashMap<String, Object>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Object> eldest) {
+                    return size() > 4096;
+                }
+            };
 
     private static final class Block {
         final String[] ks;
@@ -215,7 +228,13 @@ final class Plx2Lexicon {
         final int[] c2i = new int[65536];
         final float[] emb, upW, upB, ng, nb, outW, outB;
         final float[][] dww, dwb, lng, lnb, pw1w, pw1b, pw2w, pw2b;
-        final Map<String, String> cache = new HashMap<>();
+        final Map<String, String> cache =
+                new LinkedHashMap<String, String>(64, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                        return size() > 4096;
+                    }
+                };
         int cap;
         float[] e, h, dw;
         final float[] mid;
@@ -274,8 +293,9 @@ final class Plx2Lexicon {
             if (!hasVowel) {
                 return null;
             }
-            if (cache.containsKey(word)) {
-                return cache.get(word);
+            String cached = cache.get(word);
+            if (cached != null) {
+                return cached;
             }
             int[] ids = new int[word.length() + 2];
             ids[0] = 1;
@@ -428,9 +448,6 @@ final class Plx2Lexicon {
                 }
                 prev = bestI;
             }
-            if (cache.size() > 4096) {
-                cache.clear();
-            }
             String result = out.toString();
             cache.put(word, result);
             return result;
@@ -566,9 +583,6 @@ final class Plx2Lexicon {
             }
         }
         Block blk = new Block(ks, moffs, pidxs, i0);
-        if (bcache.size() > 512) {
-            bcache.clear();
-        }
         bcache.put(bi, blk);
         return blk;
     }
@@ -651,8 +665,8 @@ final class Plx2Lexicon {
     }
 
     Object getEntry(String w) {
-        if (rcache.containsKey(w)) {
-            Object hit = rcache.get(w);
+        Object hit = rcache.get(w);
+        if (hit != null) {
             return hit == NULL_MARKER ? null : hit;
         }
         Object v = rawExactValue(w);
@@ -693,16 +707,10 @@ final class Plx2Lexicon {
             sv = nn.predict(nnKey(w));
         }
         if (sv != null) {
-            if (rcache.size() > 4096) {
-                rcache.clear();
-            }
             rcache.put(w, sv);
             return sv;
         }
         // Cache misses too, as a marker, so repeated lookups do not rerun the network.
-        if (rcache.size() > 4096) {
-            rcache.clear();
-        }
         rcache.put(w, NULL_MARKER);
         return null;
     }

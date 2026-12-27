@@ -1,6 +1,7 @@
 package app.citrusvoice.tts;
 
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -12,7 +13,9 @@ import java.util.Map;
 final class MesmTokenizer {
 
     static final int MAX_IDS = 512;
-    private final Map<Integer, Integer> vocab = new HashMap<>();
+    private static final int BMP_SIZE = 65536;
+    private final int[] bmpVocab = new int[BMP_SIZE];
+    private final Map<Integer, Integer> wideVocab = new HashMap<>();
 
     MesmTokenizer(byte[] tokenizerJson) {
         parse(new String(tokenizerJson, StandardCharsets.UTF_8));
@@ -23,6 +26,7 @@ final class MesmTokenizer {
     }
 
     private void parse(String json) {
+        Arrays.fill(bmpVocab, -1);
         int key = json.indexOf("\"vocab\"");
         if (key < 0) {
             throw new IllegalArgumentException("tokenizer.json has no vocab");
@@ -49,7 +53,12 @@ final class MesmTokenizer {
             while (i < n && Character.isDigit(json.charAt(i))) i++;
             int id = Integer.parseInt(json.substring(start, i));
             if (k.codePointCount(0, k.length()) == 1) {
-                vocab.put(k.codePointAt(0), id);
+                int cp = k.codePointAt(0);
+                if (cp >= 0 && cp < BMP_SIZE) {
+                    bmpVocab[cp] = id;
+                } else {
+                    wideVocab.put(cp, id);
+                }
             }
         }
     }
@@ -94,8 +103,14 @@ final class MesmTokenizer {
         for (int i = 0; i < ps.length(); ) {
             int cp = ps.codePointAt(i);
             i += Character.charCount(cp);
-            Integer id = vocab.get(cp);
-            if (id != null && n < MAX_IDS) {
+            int id;
+            if (cp < BMP_SIZE) {
+                id = bmpVocab[cp];
+            } else {
+                Integer wide = wideVocab.get(cp);
+                id = wide != null ? wide : -1;
+            }
+            if (id != -1 && n < MAX_IDS) {
                 ids[n++] = id;
             }
         }

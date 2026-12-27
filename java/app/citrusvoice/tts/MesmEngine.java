@@ -5,9 +5,14 @@ import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.util.ArrayList;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.LongBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -31,6 +36,16 @@ final class MesmEngine implements AutoCloseable {
     private static final String TAG = "CitrusMesm";
     private static final String ASSET_DIR = "mesm/";
     private static final int MAX_CACHED_SESSIONS = 2;
+    /** Bump when the bundled ONNX asset changes so the extracted copy is refreshed. */
+    private static final int BUILTIN_MODEL_VERSION = 1;
+
+    /**
+     * ONNX Runtime intra-op threads. Capped at 2: phones often report 8 cores,
+     * but these small audio graphs gain little from more workers while extra
+     * threads add scheduling overhead, latency and memory/heat pressure.
+     */
+    private static final int INTRA_OP_THREADS = Math.min(2,
+            Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
 
     /** Receives levelled 24 kHz float windows as soon as they are synthesized. */
     interface AudioConsumer {
@@ -65,6 +80,12 @@ final class MesmEngine implements AutoCloseable {
     private final Plx2Lexicon lexicon;
     private final MisakiG2p g2p;
     private final OrtEnvironment env;
+    private final Map<String, OnnxTensor> inputTensors = new HashMap<>(2);
+    private final LongBuffer idBuffer = ByteBuffer.allocateDirect(MesmTokenizer.MAX_IDS * 8)
+            .order(ByteOrder.nativeOrder())
+            .asLongBuffer();
+    private OnnxTensor speedTensor;
+    private float speedTensorValue = Float.NaN;
 
     /** Bounded LRU so switching between many voices never accumulates ONNX arenas. */
     private final LinkedHashMap<String, CachedSession> sessions =
@@ -108,6 +129,83 @@ final class MesmEngine implements AutoCloseable {
             }
             return out.toByteArray();
         }
+    }
+
+    private static String readSmallText(File file) {
+        if (!file.isFile()) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[64];
+            int n = in.read(buf);
+            if (n <= 0) {
+                return "";
+            }
+            return new String(buf, 0, n, StandardCharsets.UTF_8);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static void writeSmallText(File file, String text) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void copyAsset(Context context, String name, File dest) throws IOException {
+        try (InputStream in = context.getAssets().open(name);
+             FileOutputStream out = new FileOutputStream(dest)) {
+            byte[] buf = new byte[16 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+    }
+
+    /**
+     * Extracts the bundled ONNX model once into app-private storage, so ORT can
+     * open it from a file path instead of copying 2.6 MB through a Java byte[].
+     * A missing, wrong-size or older-version copy is re-extracted atomically.
+     */
+    private synchronized File ensureBuiltinModelFile(MesmVoices.Voice voice) throws IOException {
+        File dest = MesmVoices.modelFile(voice, modelRoot);
+        File marker = new File(dest.getPath() + ".version");
+        String expectedMarker = BUILTIN_MODEL_VERSION + ":" + voice.approxBytes;
+        if (dest.isFile() && dest.length() > 0
+                && (voice.approxBytes <= 0 || dest.length() == voice.approxBytes)
+                && expectedMarker.equals(readSmallText(marker))) {
+            return dest;
+        }
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.isDirectory() && !parent.mkdirs()) {
+            throw new IOException("cannot create model directory: " + parent);
+        }
+        File tmp = new File(dest.getPath() + ".tmp");
+        //noinspection ResultOfMethodCallIgnored
+        tmp.delete();
+        try {
+            copyAsset(appContext, ASSET_DIR + voice.repoPath, tmp);
+            if (voice.approxBytes > 0 && tmp.length() != voice.approxBytes) {
+                throw new IOException("built-in model size mismatch: " + tmp.length()
+                        + " != " + voice.approxBytes);
+            }
+            if (dest.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dest.delete();
+            }
+            if (!tmp.renameTo(dest)) {
+                throw new IOException("cannot move built-in model into place: " + dest);
+            }
+            writeSmallText(marker, expectedMarker);
+        } finally {
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        }
+        return dest;
     }
 
     private static void closeQuietly(OrtSession session) {
@@ -154,8 +252,8 @@ final class MesmEngine implements AutoCloseable {
     private OrtSession openSession(MesmVoices.Voice voice, OrtSession.SessionOptions opts)
             throws IOException, OrtException {
         if (voice.builtin) {
-            byte[] modelBytes = readAsset(appContext, ASSET_DIR + voice.repoPath);
-            return env.createSession(modelBytes, opts);
+            File modelFile = ensureBuiltinModelFile(voice);
+            return env.createSession(modelFile.getAbsolutePath(), opts);
         }
         File modelFile = MesmVoices.modelFile(voice, modelRoot);
         if (!modelFile.isFile() || modelFile.length() == 0) {
@@ -185,7 +283,7 @@ final class MesmEngine implements AutoCloseable {
         boolean noOpt = voice.noOptByDefault || noOptVoiceIds.contains(voice.id);
         OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
         try {
-            opts.setIntraOpNumThreads(1);
+            opts.setIntraOpNumThreads(INTRA_OP_THREADS);
             opts.setInterOpNumThreads(1);
             if (noOpt) {
                 opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.NO_OPT);
@@ -213,34 +311,25 @@ final class MesmEngine implements AutoCloseable {
         }
     }
 
+    /** Opens and caches a voice session ahead of the first synthesis request. */
+    synchronized void prewarm(MesmVoices.Voice voice) throws IOException, OrtException {
+        if (voice != null) {
+            sessionFor(voice);
+        }
+    }
+
     /**
-     * Plans the whole utterance (cheap G2P, no audio buffering), then streams
-     * each phoneme window to the consumer as soon as ONNX returns its waveform.
-     * Falls back to the built-in Heart v2f-lite voice when another voice fails
-     * before any audio has been emitted.
+     * Processes the utterance sentence by sentence: G2P and tokenize one
+     * sentence, stream its windows, then move to the next. Falls back to the
+     * built-in Heart v2f-lite voice from the current window when another
+     * voice fails before any audio has been emitted.
      */
     synchronized void synthesizeStream(String text, String requestedVoice, float speed,
                                        AudioConsumer consumer)
             throws IOException, OrtException, NoSpeechException {
-        List<int[]> plan = new ArrayList<>();
-        for (String sentence : MesmAudio.splitSentences(text)) {
-            if (consumer.isCancelled()) {
-                return;
-            }
-            String phonemes = g2p.g2p(sentence);
-            for (String window : MesmAudio.splitPhonemes(phonemes)) {
-                int[] ids = tokenizer.tokenizeIds(window);
-                if (ids.length > 2) {
-                    plan.add(ids);
-                }
-            }
-        }
-        if (plan.isEmpty()) {
-            throw new NoSpeechException("no pronounceable English words");
-        }
-        int[][] windows = plan.toArray(new int[0][]);
+        List<String> sentences = MesmAudio.splitSentences(text);
         float effSpeed = (speed > 0.05f && !Float.isNaN(speed)) ? speed : 1.0f;
-        MesmVoices.Voice voice = MesmVoices.resolve(requestedVoice, appContext);
+        MesmVoices.Voice activeVoice = MesmVoices.resolve(requestedVoice, appContext);
         final boolean[] audioDelivered = {false};
         AudioConsumer tracking = new AudioConsumer() {
             @Override
@@ -254,67 +343,103 @@ final class MesmEngine implements AutoCloseable {
                 return consumer.isCancelled();
             }
         };
-        boolean emitted;
-        try {
-            emitted = streamWith(voice, windows, effSpeed, tracking);
-        } catch (IOException | OrtException | RuntimeException e) {
-            if (voice.builtin || audioDelivered[0] || consumer.isCancelled()) {
-                throw e;
+
+        OrtSession session = null;
+        boolean sessionOpen = false;
+        boolean firstWindow = true;
+        boolean anyWindow = false;
+        boolean emitted = false;
+        int lastSentence = sentences.size() - 1;
+        for (int si = 0; si < sentences.size(); si++) {
+            if (consumer.isCancelled()) {
+                return;
             }
-            Log.w(TAG, "Voice " + voice.id + " failed, falling back to built-in Heart v2f-lite: " + e);
-            evict(voice.id);
-            emitted = streamWith(MesmVoices.defaultVoice(), windows, effSpeed, tracking);
+            String sentence = sentences.get(si);
+            String phonemes = g2p.g2p(sentence);
+            List<String> windows = MesmAudio.splitPhonemes(phonemes);
+            for (int wi = 0; wi < windows.size(); wi++) {
+                if (consumer.isCancelled()) {
+                    return;
+                }
+                int[] ids = tokenizer.tokenizeIds(windows.get(wi));
+                if (ids.length <= 2) {
+                    continue;
+                }
+                boolean isFirst = firstWindow;
+                boolean isLast = si == lastSentence && wi == windows.size() - 1;
+                firstWindow = false;
+                anyWindow = true;
+
+                float[] raw;
+                while (true) {
+                    try {
+                        if (!sessionOpen) {
+                            session = sessionFor(activeVoice);
+                            sessionOpen = true;
+                        }
+                        raw = runWindow(session, ids, effSpeed);
+                        break;
+                    } catch (IOException | OrtException | RuntimeException e) {
+                        if (activeVoice.builtin || audioDelivered[0] || consumer.isCancelled()) {
+                            throw e;
+                        }
+                        Log.w(TAG, "Voice " + activeVoice.id
+                                + " failed, falling back to built-in Heart v2f-lite: " + e);
+                        evict(activeVoice.id);
+                        session = null;
+                        sessionOpen = false;
+                        activeVoice = MesmVoices.defaultVoice();
+                    }
+                }
+                if (raw.length == 0) {
+                    continue;
+                }
+                int[] trim = MesmAudio.trimRange(raw, isFirst, isLast,
+                        activeVoice.gapScale, activeVoice.leadKeepSeconds);
+                int from = trim[0];
+                int count = trim[1] - from;
+                if (count <= 0) {
+                    continue;
+                }
+                MesmAudio.applyFade(raw, from, trim[1], trim[2], trim[3]);
+                MesmAudio.levelInPlace(raw, from, trim[1], activeVoice.linearGain);
+                emitted = true;
+                if (!tracking.onChunk(raw, from, count, isLast)) {
+                    return;
+                }
+            }
+        }
+        if (!anyWindow) {
+            if (consumer.isCancelled()) {
+                return;
+            }
+            throw new NoSpeechException("no pronounceable English words");
         }
         if (!emitted && !consumer.isCancelled()) {
             throw new NoSpeechException("no synthesized audio");
         }
     }
 
-    private boolean streamWith(MesmVoices.Voice voice, int[][] windows, float speed,
-                               AudioConsumer consumer) throws IOException, OrtException {
-        OrtSession session = sessionFor(voice);
-        boolean emitted = false;
-        for (int i = 0; i < windows.length; i++) {
-            if (consumer.isCancelled()) {
-                return emitted;
-            }
-            float[] raw = runWindow(session, windows[i], speed);
-            if (raw.length == 0) {
-                continue;
-            }
-            int[] trim = MesmAudio.trimRange(raw, i == 0, i == windows.length - 1,
-                    voice.gapScale, voice.leadKeepSeconds);
-            int from = trim[0];
-            int count = trim[1] - from;
-            if (count <= 0) {
-                continue;
-            }
-            MesmAudio.applyFade(raw, from, trim[1], trim[2], trim[3]);
-            MesmAudio.levelInPlace(raw, from, trim[1], voice.gainDb);
-            emitted = true;
-            if (!consumer.onChunk(raw, from, count, i == windows.length - 1)) {
-                return emitted;
-            }
-        }
-        return emitted;
-    }
-
     private float[] runWindow(OrtSession session, int[] ids, float speed) throws OrtException {
-        long[] longIds = new long[ids.length];
-        for (int i = 0; i < ids.length; i++) {
-            longIds[i] = ids[i];
+        if (speedTensor == null || Float.compare(speed, speedTensorValue) != 0) {
+            if (speedTensor != null) {
+                inputTensors.remove("speed");
+                speedTensor.close();
+                speedTensor = null;
+            }
+            speedTensor = OnnxTensor.createTensor(env, new float[]{speed});
+            speedTensorValue = speed;
         }
-        long[][] inputArr = new long[][]{longIds};
-        float[] speedArr = new float[]{speed};
-        Map<String, OnnxTensor> inputs = new HashMap<>(2);
-        OnnxTensor inputTensor = null;
-        OnnxTensor speedTensor = null;
+        idBuffer.clear();
+        for (int i = 0; i < ids.length; i++) {
+            idBuffer.put(ids[i]);
+        }
+        idBuffer.flip();
+        OnnxTensor inputTensor = OnnxTensor.createTensor(env, idBuffer, new long[]{1, ids.length});
         try {
-            inputTensor = OnnxTensor.createTensor(env, inputArr);
-            speedTensor = OnnxTensor.createTensor(env, speedArr);
-            inputs.put("input_ids", inputTensor);
-            inputs.put("speed", speedTensor);
-            try (OrtSession.Result result = session.run(inputs)) {
+            inputTensors.put("input_ids", inputTensor);
+            inputTensors.put("speed", speedTensor);
+            try (OrtSession.Result result = session.run(inputTensors)) {
                 OnnxValue value = result.size() > 0 ? result.get(0) : null;
                 if (value == null) {
                     return new float[0];
@@ -337,13 +462,8 @@ final class MesmEngine implements AutoCloseable {
                         + (raw == null ? "null" : raw.getClass().getName()));
             }
         } finally {
-            if (inputTensor != null) {
-                inputTensor.close();
-            }
-            if (speedTensor != null) {
-                speedTensor.close();
-            }
-            inputs.clear();
+            inputTensors.remove("input_ids");
+            inputTensor.close();
         }
     }
 
@@ -361,5 +481,14 @@ final class MesmEngine implements AutoCloseable {
     @Override
     public synchronized void close() {
         clearSessions();
+        inputTensors.clear();
+        if (speedTensor != null) {
+            try {
+                speedTensor.close();
+            } catch (Throwable ignored) {
+            }
+            speedTensor = null;
+        }
+        speedTensorValue = Float.NaN;
     }
 }

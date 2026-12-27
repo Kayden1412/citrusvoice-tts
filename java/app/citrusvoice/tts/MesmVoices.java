@@ -40,6 +40,7 @@ final class MesmVoices {
         final String sha256;
         final long approxBytes;
         final float gainDb;
+        final float linearGain;
         final float gapScale;
         final float leadKeepSeconds;
         final boolean builtin;
@@ -55,6 +56,7 @@ final class MesmVoices {
             this.sha256 = sha256;
             this.approxBytes = approxBytes;
             this.gainDb = gainDb;
+            this.linearGain = (float) Math.pow(10.0, gainDb / 20.0);
             this.gapScale = gapScale;
             this.leadKeepSeconds = leadKeepSeconds;
             this.builtin = builtin;

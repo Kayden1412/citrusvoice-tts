@@ -889,6 +889,35 @@ final class MisakiG2p {
                 || j.equals("billion") || j.equals("trillion");
     }
 
+    private static boolean isRangeDash(String s) {
+        return "-".equals(s) || "–".equals(s);
+    }
+
+    private static boolean isNumericRangeDash(List<String> subs, int i) {
+        return i > 0 && i + 1 < subs.size()
+                && isRangeDash(subs.get(i))
+                && isNumber(subs.get(i - 1), true)
+                && isNumber(subs.get(i + 1), true);
+    }
+
+    /** Converts standalone "-" or "–" tokens between two numeric tokens into the word "to". */
+    private static void markStandaloneNumericRanges(List<Tok> toks) {
+        for (int i = 1; i + 1 < toks.size(); i++) {
+            Tok prev = toks.get(i - 1);
+            Tok cur = toks.get(i);
+            Tok next = toks.get(i + 1);
+            if (!cur.punct || cur.currency != null || !isRangeDash(cur.text)) continue;
+            if (prev.punct || next.punct || !isNumToken(prev) || !isNumToken(next)) continue;
+            cur.punct = false;
+            cur.text = "to";
+            cur.ps = null;
+            cur.subs = new ArrayList<>();
+            cur.subs.add("to");
+            if (prev.ws == null || prev.ws.isEmpty()) prev.ws = " ";
+            if (cur.ws == null || cur.ws.isEmpty()) cur.ws = " ";
+        }
+    }
+
     private static Ctx nextContext(Ctx ctx, String ps, String text) {
         Boolean fv = ctx.futureVowel;
         if (ps != null && !ps.isEmpty()) {
@@ -916,7 +945,14 @@ final class MisakiG2p {
             seenKind[kind] = true;
         }
         int kinds = (seenKind[0] ? 1 : 0) + (seenKind[1] ? 1 : 0) + (seenKind[2] ? 1 : 0);
-        boolean prespace = hasSlash || kinds > 1;
+        boolean hasRangeDash = false;
+        for (int i = 1; i + 1 < subs.size(); i++) {
+            if (isNumericRangeDash(subs, i)) {
+                hasRangeDash = true;
+                break;
+            }
+        }
+        boolean prespace = hasSlash || kinds > 1 || hasRangeDash;
         if (!prespace) {
             List<int[]> idx = new ArrayList<>();
             for (int i = 0; i < ps.length; i++) {
@@ -963,6 +999,7 @@ final class MisakiG2p {
     private String g2pOnce(String text) {
         String normalized = WS_RUN.matcher(text).replaceAll(" ").trim();
         List<Tok> toks = tokenize(normalized);
+        markStandaloneNumericRanges(toks);
         Ctx ctx = new Ctx(null, false, false);
         for (int ti = toks.size() - 1; ti >= 0; ti--) {
             Tok t = toks.get(ti);
@@ -992,26 +1029,32 @@ final class MisakiG2p {
                 } else {
                     right--;
                     if (ps[right] == null) {
-                        boolean allJunk = true;
-                        for (int q = 0; q < w.get(right).length(); ) {
-                            int c = w.get(right).codePointAt(q);
-                            q += Character.charCount(c);
-                            if (!SUBTOKEN_JUNKS.contains(c)) {
-                                allJunk = false;
-                                break;
-                            }
-                        }
-                        if (allJunk) {
-                            ps[right] = "";
+                        if (isNumericRangeDash(w, right)) {
+                            String toPs = lexicon("to", false, null, ctx);
+                            ps[right] = toPs != null ? toPs : "to";
+                            ctx = nextContext(ctx, ps[right], "to");
                         } else {
-                            String sub = w.get(right);
-                            if (isShortVowellessAscii(sub)) {
-                                String spelled = getNNP(sub);
-                                ps[right] = spelled != null ? spelled : "";
-                            } else {
-                                // No eSpeak fallback is bundled: skip just this unknown
-                                // subtoken and keep resolving the rest of the token.
+                            boolean allJunk = true;
+                            for (int q = 0; q < w.get(right).length(); ) {
+                                int c = w.get(right).codePointAt(q);
+                                q += Character.charCount(c);
+                                if (!SUBTOKEN_JUNKS.contains(c)) {
+                                    allJunk = false;
+                                    break;
+                                }
+                            }
+                            if (allJunk) {
                                 ps[right] = "";
+                            } else {
+                                String sub = w.get(right);
+                                if (isShortVowellessAscii(sub)) {
+                                    String spelled = getNNP(sub);
+                                    ps[right] = spelled != null ? spelled : "";
+                                } else {
+                                    // No eSpeak fallback is bundled: skip just this unknown
+                                    // subtoken and keep resolving the rest of the token.
+                                    ps[right] = "";
+                                }
                             }
                         }
                     }
