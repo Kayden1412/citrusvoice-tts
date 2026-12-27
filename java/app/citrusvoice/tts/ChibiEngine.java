@@ -173,7 +173,9 @@ final class ChibiEngine implements AutoCloseable {
         }
         lastSynthMs = 0;
         lastSynthSamples = 0;
-        float effSpeed = (speed > 0.05f && !Float.isNaN(speed)) ? speed : 1.0f;
+        // Match chibi_tts::model::Model::synthesize's 0.25..=4.0 speed range.
+        float effSpeed = (!Float.isFinite(speed) || speed <= 0f)
+                ? 1.0f : Math.min(4.0f, Math.max(0.25f, speed));
         int voice = (voiceIndex >= 0 && voiceIndex < voiceNames.length) ? voiceIndex : 0;
         for (int i = 0; i < sentences.size(); i++) {
             if (consumer.isCancelled()) {

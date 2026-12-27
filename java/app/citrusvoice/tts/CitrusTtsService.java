@@ -775,6 +775,11 @@ public class CitrusTtsService extends TextToSpeechService {
         return cancelledUtteranceSeq.get() == seq || callback.hasFinished();
     }
 
+    /** True when text contains Hiragana, Katakana or halfwidth Katakana (not bare Hanzi). */
+    static boolean containsJapaneseKana(CharSequence text) {
+        return ChibiRouting.containsJapaneseKana(text);
+    }
+
     @Override
     protected void onSynthesizeText(SynthesisRequest request, SynthesisCallback callback) {
         if (request == null || callback == null) {
@@ -810,6 +815,10 @@ public class CitrusTtsService extends TextToSpeechService {
         lastCaller = (callerPackages != null && callerPackages.length > 0)
                 ? callerPackages[0] : ("uid=" + callerUid);
 
+        boolean explicitAliasLocale = alias != null && alias.locale != null
+                && !alias.locale.trim().isEmpty();
+        boolean explicitAliasVoice = alias != null && alias.voice != null
+                && !alias.voice.trim().isEmpty();
         Locale targetLocale = alias != null
                 ? parseLocaleTag(alias.locale)
                 : requestLocale(request);
@@ -819,10 +828,18 @@ public class CitrusTtsService extends TextToSpeechService {
         String desiredVoice;
         boolean english = "en".equalsIgnoreCase(targetLocale.getLanguage());
         boolean japanese = "ja".equalsIgnoreCase(targetLocale.getLanguage());
-        if (japanese && ChibiEngine.isReady(this)
-                && (alias == null || alias.voice == null || alias.voice.isEmpty())) {
+        // Reading apps like Moon+ Reader Pro often send an English locale even
+        // when the passage is Japanese; kana in the text wins unless an alias
+        // or an explicit non-English/non-ja locale pinned the language.
+        if (!japanese && ChibiRouting.autoDetectJapanese(
+                text, targetLocale, explicitAliasLocale, explicitAliasVoice)) {
+            japanese = true;
+            english = false;
+            targetLocale = Locale.JAPAN;
+        }
+        if (japanese && !explicitAliasVoice) {
             desiredVoice = ChibiEngine.VOICE_ID;
-        } else if (alias != null && alias.voice != null && !alias.voice.isEmpty()) {
+        } else if (explicitAliasVoice) {
             // Explicit per-app alias wins over the global model selection.
             desiredVoice = alias.voice;
         } else if (english) {
@@ -857,26 +874,40 @@ public class CitrusTtsService extends TextToSpeechService {
             // English speech is synthesized on-device with mesm-tts; Japanese
             // uses chibi-tts when libchibi.so and its models are installed.
             // Other languages keep routing to the device's installed TTS backend.
-            if (japanese && ChibiEngine.isReady(this)
-                    && ChibiEngine.VOICE_ID.equalsIgnoreCase(desiredVoice)) {
-                ChibiEngine chibi = getChibiEngine();
-                if (chibi != null) {
-                    long t0 = System.currentTimeMillis();
-                    try {
-                        setStatus("chibi-tts: synthesizing Japanese…");
-                        if (streamChibi(chibi, text, speed, callback, t0, seq)) {
-                            return;
+            if (japanese) {
+                if (ChibiEngine.isReady(this)
+                        && ChibiEngine.VOICE_ID.equalsIgnoreCase(desiredVoice)) {
+                    ChibiEngine chibi = getChibiEngine();
+                    if (chibi != null) {
+                        long t0 = System.currentTimeMillis();
+                        try {
+                            setStatus("chibi-tts: synthesizing Japanese…");
+                            if (streamChibi(chibi, text, speed, callback, t0, seq)) {
+                                return;
+                            }
+                            lastMesmIssue = "returned empty audio";
+                            setStatus("chibi-tts " + lastMesmIssue + "; trying backend TTS");
+                        } catch (Throwable t) {
+                            if (isNormalCancel(callback, seq)) {
+                                return;
+                            }
+                            lastMesmIssue = "synthesis failed: " + describeError(t);
+                            setStatus("chibi-tts " + lastMesmIssue + "; trying backend TTS");
+                            Log.w(TAG, "chibi-tts synthesis failed; trying backend TTS", t);
                         }
-                        lastMesmIssue = "returned empty audio";
+                    } else {
+                        lastMesmIssue = "chibi engine init failed";
                         setStatus("chibi-tts " + lastMesmIssue + "; trying backend TTS");
-                    } catch (Throwable t) {
-                        if (isNormalCancel(callback, seq)) {
-                            return;
-                        }
-                        lastMesmIssue = "synthesis failed: " + describeError(t);
-                        setStatus("chibi-tts " + lastMesmIssue + "; trying backend TTS");
-                        Log.w(TAG, "chibi-tts synthesis failed; trying backend TTS", t);
                     }
+                } else {
+                    if (!ChibiEngine.isRuntimeAvailable()) {
+                        lastMesmIssue = "skipped: " + ChibiEngine.unavailableReason();
+                    } else if (!ChibiModels.areInstalled(this)) {
+                        lastMesmIssue = "skipped: Japanese chibi model files not downloaded";
+                    } else {
+                        lastMesmIssue = "skipped: explicit voice " + desiredVoice + " requested";
+                    }
+                    setStatus("chibi-tts " + lastMesmIssue + "; trying backend TTS");
                 }
             } else if (english) {
                 MesmEngine engine = getMesmEngine();
