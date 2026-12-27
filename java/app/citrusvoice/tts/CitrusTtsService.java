@@ -566,9 +566,21 @@ public class CitrusTtsService extends TextToSpeechService {
 
     private void logMesmOk(String voiceId, long samples, long startedAt) {
         long ms = System.currentTimeMillis() - startedAt;
+        String bench = "";
+        MesmEngine engine = mesmEngine;
+        if (engine != null) {
+            long synthMs = engine.lastSynthMs();
+            long audioSamples = engine.lastSynthSamples();
+            if (synthMs > 0 && audioSamples > 0) {
+                double audioMs = audioSamples / 24.0;
+                bench = String.format(java.util.Locale.US,
+                        " | synth %d ms / %.2fx RT (init %d ms)",
+                        synthMs, synthMs / audioMs, engine.lastInitMs());
+            }
+        }
         setStatus("mesm-tts OK: voice " + voiceId + ", "
                 + String.format(java.util.Locale.US, "%.1f", samples / 24000.0)
-                + " s audio in " + ms + " ms"
+                + " s audio in " + ms + " ms" + bench
                 + (lastCaller != null ? " [" + lastCaller + "]" : ""));
     }
 

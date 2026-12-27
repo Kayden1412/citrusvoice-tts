@@ -83,6 +83,10 @@ final class MesmEngine implements AutoCloseable {
     private final MisakiG2p g2p;
     private final OrtEnvironment env;
     private final Map<String, OnnxTensor> inputTensors = new HashMap<>(2);
+    /** Last synthesis timings (milliseconds), for the status line / benchmark. */
+    private long lastInitMs = -1;
+    private long lastSynthMs = 0;
+    private long lastSynthSamples = 0;
     private final LongBuffer idBuffer = ByteBuffer.allocateDirect(MesmTokenizer.MAX_IDS * 8)
             .order(ByteOrder.nativeOrder())
             .asLongBuffer();
@@ -282,6 +286,7 @@ final class MesmEngine implements AutoCloseable {
         CachedSession cached = sessions.get(voice.id);
         boolean sameKind = cached != null && (voice.isPdnV3() ? cached.pdn != null : cached.ort != null);
         if (cached != null && sameKind && cached.fileLength == sig[0] && cached.lastModified == sig[1]) {
+            lastInitMs = 0; // session already open
             return cached;
         }
         if (cached != null) {
@@ -302,10 +307,12 @@ final class MesmEngine implements AutoCloseable {
             }
             File modelFile = MesmVoices.modelFile(voice, modelRoot);
             PdnV3Engine pdn = null;
+            long t0 = System.nanoTime();
             try {
                 pdn = new PdnV3Engine(appContext, modelFile);
                 CachedSession opened = new CachedSession(null, pdn, sig[0], sig[1]);
                 sessions.put(voice.id, opened);
+                lastInitMs = Math.max(0, Math.round((System.nanoTime() - t0) / 1e6));
                 return opened;
             } catch (IOException | RuntimeException e) {
                 if (pdn != null) {
@@ -317,6 +324,7 @@ final class MesmEngine implements AutoCloseable {
                 throw e;
             }
         }
+        long t0 = System.nanoTime();
         boolean noOpt = voice.noOptByDefault || noOptVoiceIds.contains(voice.id);
         OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
         try {
@@ -343,10 +351,26 @@ final class MesmEngine implements AutoCloseable {
             }
             CachedSession opened = new CachedSession(session, null, sig[0], sig[1]);
             sessions.put(voice.id, opened);
+            lastInitMs = Math.max(0, Math.round((System.nanoTime() - t0) / 1e6));
             return opened;
         } finally {
             opts.close();
         }
+    }
+
+    /** Last voice-session open time in ms (0 for a cached session, -1 if none). */
+    synchronized long lastInitMs() {
+        return lastInitMs;
+    }
+
+    /** Total time spent in runWindow() for the last synthesizeStream() call. */
+    synchronized long lastSynthMs() {
+        return lastSynthMs;
+    }
+
+    /** Total raw waveform samples produced by the last synthesizeStream() call. */
+    synchronized long lastSynthSamples() {
+        return lastSynthSamples;
     }
 
     /** Opens and caches a voice session ahead of the first synthesis request. */
@@ -384,6 +408,8 @@ final class MesmEngine implements AutoCloseable {
 
         CachedSession session = null;
         boolean sessionOpen = false;
+        lastSynthMs = 0;
+        lastSynthSamples = 0;
         boolean firstWindow = true;
         boolean anyWindow = false;
         boolean emitted = false;
@@ -415,7 +441,10 @@ final class MesmEngine implements AutoCloseable {
                             session = sessionFor(activeVoice);
                             sessionOpen = true;
                         }
+                        long t0 = System.nanoTime();
                         raw = runWindow(session, activeVoice, ids, effSpeed);
+                        lastSynthMs += Math.max(0, Math.round((System.nanoTime() - t0) / 1e6));
+                        lastSynthSamples += raw.length;
                         break;
                     } catch (IOException | OrtException | RuntimeException e) {
                         if (activeVoice.builtin || audioDelivered[0] || consumer.isCancelled()) {

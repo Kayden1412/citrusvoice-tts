@@ -7,6 +7,9 @@
 #include "pdn_rt.h"
 
 #define PDN_MAX_CALL_ARGS 16
+#define PDN_MAX_IDS 512
+/* Use pdn_decode() single-shot inside pdn_rt_synth_window. */
+#define PDN_USE_SINGLE_SHOT 0
 
 static char g_error[512];
 
@@ -29,15 +32,15 @@ static PdnInstance *handle_of(jlong handle) {
 
 JNIEXPORT jlong JNICALL
 Java_app_citrusvoice_tts_PdnV3Engine_nativeCreate(JNIEnv *env, jclass clazz,
-                                                  jbyteArray jwasm) {
+                                                  jbyteArray jaot) {
     (void)clazz;
-    if (!jwasm) {
-        set_error("wasm bytes missing");
+    if (!jaot) {
+        set_error("aot bytes missing");
         return 0;
     }
-    jsize len = (*env)->GetArrayLength(env, jwasm);
+    jsize len = (*env)->GetArrayLength(env, jaot);
     if (len <= 0) {
-        set_error("wasm bytes empty");
+        set_error("aot bytes empty");
         return 0;
     }
     jbyte *tmp = (jbyte *)malloc((size_t)len);
@@ -45,10 +48,10 @@ Java_app_citrusvoice_tts_PdnV3Engine_nativeCreate(JNIEnv *env, jclass clazz,
         set_error("out of memory");
         return 0;
     }
-    (*env)->GetByteArrayRegion(env, jwasm, 0, len, tmp);
+    (*env)->GetByteArrayRegion(env, jaot, 0, len, tmp);
     if ((*env)->ExceptionCheck(env)) {
         free(tmp);
-        set_error("could not read wasm bytes");
+        set_error("could not read aot bytes");
         return 0;
     }
     char err[512];
@@ -153,29 +156,18 @@ Java_app_citrusvoice_tts_PdnV3Engine_nativeWrite(JNIEnv *env, jclass clazz,
         return;
     }
     PdnInstance *p = handle_of(handle);
-    if (!p) {
-        set_error("invalid pdn handle");
-        throw_runtime(env, g_error);
-        return;
-    }
-    uint8_t *tmp = (uint8_t *)malloc((size_t)len);
-    if (!tmp) {
-        set_error("out of memory");
-        throw_runtime(env, g_error);
-        return;
-    }
-    (*env)->GetByteArrayRegion(env, jsrc, off, len, (jbyte *)tmp);
-    if ((*env)->ExceptionCheck(env)) {
-        free(tmp);
-        return;
-    }
     char err[512];
     err[0] = '\0';
-    bool ok = pdn_rt_write(p, (uint32_t)ptr, tmp, (uint32_t)len, err, sizeof(err));
-    free(tmp);
-    if (!ok) {
-        set_error(err);
+    jbyte *dst = (jbyte *)pdn_rt_check_range(p, (uint32_t)ptr, (uint32_t)len,
+                                             err, sizeof(err));
+    if (!dst) {
+        set_error(err[0] ? err : "invalid pdn handle");
         throw_runtime(env, g_error);
+        return;
+    }
+    /* Copy straight from the Java array into wasm linear memory. */
+    (*env)->GetByteArrayRegion(env, jsrc, off, len, dst);
+    if ((*env)->ExceptionCheck(env)) {
         return;
     }
     set_error("");
@@ -200,27 +192,18 @@ Java_app_citrusvoice_tts_PdnV3Engine_nativeReadFloats(JNIEnv *env, jclass clazz,
         return;
     }
     PdnInstance *p = handle_of(handle);
-    if (!p) {
-        set_error("invalid pdn handle");
-        throw_runtime(env, g_error);
-        return;
-    }
-    float *tmp = (float *)malloc((size_t)count * sizeof(float));
-    if (!tmp) {
-        set_error("out of memory");
-        throw_runtime(env, g_error);
-        return;
-    }
     char err[512];
     err[0] = '\0';
-    bool ok = pdn_rt_read(p, (uint32_t)ptr, tmp, (uint32_t)((size_t)count * 4), err, sizeof(err));
-    if (ok) {
-        (*env)->SetFloatArrayRegion(env, jdst, dst_off, count, (const jfloat *)tmp);
-    }
-    free(tmp);
-    if (!ok) {
-        set_error(err);
+    const jfloat *src = (const jfloat *)pdn_rt_check_range(
+            p, (uint32_t)ptr, (uint32_t)count * 4u, err, sizeof(err));
+    if (!src) {
+        set_error(err[0] ? err : "invalid pdn handle");
         throw_runtime(env, g_error);
+        return;
+    }
+    /* Copy straight from wasm linear memory into the Java array. */
+    (*env)->SetFloatArrayRegion(env, jdst, dst_off, count, src);
+    if ((*env)->ExceptionCheck(env)) {
         return;
     }
     set_error("");
@@ -244,6 +227,60 @@ Java_app_citrusvoice_tts_PdnV3Engine_nativeReadString(JNIEnv *env, jclass clazz,
         buf[0] = '\0';
     }
     return (*env)->NewStringUTF(env, buf);
+}
+
+/*
+ * One-crossing synthesis: copies its own ids, runs the whole window in C and
+ * returns the waveform as a Java float[] (no per-step JNI calls, no malloc).
+ */
+JNIEXPORT jfloatArray JNICALL
+Java_app_citrusvoice_tts_PdnV3Engine_nativeSynthWindow(JNIEnv *env, jclass clazz,
+                                                       jlong handle, jint ids_ptr,
+                                                       jintArray jids, jfloat speed) {
+    (void)clazz;
+    if (!jids) {
+        set_error("missing phoneme ids");
+        throw_runtime(env, g_error);
+        return NULL;
+    }
+    jsize n = (*env)->GetArrayLength(env, jids);
+    if (n <= 0 || n > PDN_MAX_IDS) {
+        set_error("invalid phoneme id count");
+        throw_runtime(env, g_error);
+        return NULL;
+    }
+    int32_t ids[PDN_MAX_IDS];
+    (*env)->GetIntArrayRegion(env, jids, 0, n, (jint *)ids);
+    if ((*env)->ExceptionCheck(env)) {
+        return NULL;
+    }
+    PdnInstance *p = handle_of(handle);
+    if (!p) {
+        set_error("invalid pdn handle");
+        throw_runtime(env, g_error);
+        return NULL;
+    }
+    float *wave = NULL;
+    uint32_t samples = 0;
+    char err[512];
+    err[0] = '\0';
+    if (!pdn_rt_synth_window(p, (uint32_t)ids_ptr, ids, (uint32_t)n, speed,
+                             PDN_USE_SINGLE_SHOT != 0, &wave, &samples,
+                             err, sizeof(err))) {
+        set_error(err);
+        throw_runtime(env, g_error);
+        return NULL;
+    }
+    jfloatArray out = (*env)->NewFloatArray(env, (jsize)samples);
+    if (!out) {
+        return NULL;
+    }
+    if (samples > 0) {
+        (*env)->SetFloatArrayRegion(env, out, 0, (jsize)samples,
+                                    (const jfloat *)wave);
+    }
+    set_error("");
+    return out;
 }
 
 JNIEXPORT jstring JNICALL

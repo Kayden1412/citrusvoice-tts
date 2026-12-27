@@ -11,24 +11,24 @@ import java.nio.ByteOrder;
 
 /**
  * Runs a mesmertech mesm-tts pdn v3 model (web/v3/models/*.pdn) inside the
- * bundled pdn.wasm engine through the native libpdnwasm.so JNI bridge
- * (WAMR interpreter with SIMD128 via SIMDe, arm64-v8a).
+ * bundled pdn v3 engine precompiled to {@code assets/mesm/pdn/pdn.aot} and
+ * executed by the native libpdnwasm.so bridge (WAMR AOT runtime, arm64-v8a).
  *
- * Protocol mirrors web/v3/engine/pdn.mjs:
+ * Protocol mirrors web/v3/engine/pdn.mjs with paradee's defaults
+ * (int8Mode=2, q8Mask=0x7f):
  *   PDN1 header + raw blob -> 64-byte tensor descriptors + cfg.icfg/fcfg
- *   -> pdn_init_opt (or pdn_init) -> per window:
+ *   -> pdn_init_opt -> per window the native side runs
  *      pdn_noise_mode(0, seed++) -> pdn_text(ids, speed) -> pdn_dec_begin()
- *      -> pdn_dec_step(16, 40, 40, ...) while reading float32 from
- *         memory[pdn_wave() + 4 * done].
+ *      -> pdn_dec_step(16, 40, 40, ...) -> pdn_wave() in one JNI call.
  *
- * If libpdnwasm.so is not present in the APK, isRuntimeAvailable() is false
- * and callers mark pdn v3 voices unavailable; there is no WebView fallback.
+ * The AOT module is the only engine (no interpreter or WebView fallback);
+ * if libpdnwasm.so or pdn.aot is missing, isRuntimeAvailable() is false and
+ * callers mark pdn v3 voices unavailable.
  */
 final class PdnV3Engine implements AutoCloseable {
-    private static final String WASM_ASSET = "mesm/pdn/pdn.wasm";
-    private static final int[] NO_ARGS = new int[0];
-    private static final int FIRST_CHUNK = 16;
-    private static final int NEXT_CHUNK = 40;
+    private static final String AOT_ASSET = "mesm/pdn/pdn.aot";
+    private static final int INT8_MODE = 2;
+    private static final int Q8_MASK = 0x7f;
     /** WAMR runtime state is process-global; serialize every native call. */
     private static final Object NATIVE_LOCK = new Object();
 
@@ -49,19 +49,18 @@ final class PdnV3Engine implements AutoCloseable {
         LOAD_ERROR = error;
     }
 
-    private static native long nativeCreate(byte[] wasmBytes);
+    private static native long nativeCreate(byte[] aotBytes);
     private static native void nativeDestroy(long handle);
     private static native boolean nativeHasFunction(long handle, String name);
     private static native int nativeCall(long handle, String name, int[] args);
     private static native void nativeWrite(long handle, int ptr, byte[] src, int off, int len);
-    private static native void nativeReadFloats(long handle, int ptr, float[] dst, int dstOff, int count);
+    private static native float[] nativeSynthWindow(long handle, int idsPtr, int[] ids, float speed);
     private static native String nativeReadString(long handle, int ptr, int maxLen);
     private static native String nativeLastError();
 
     private long handle;
     private final int maxPos;
     private final int idsPtr;
-    private int seed = 1;
 
     static boolean isRuntimeAvailable() {
         return NATIVE_AVAILABLE;
@@ -79,11 +78,11 @@ final class PdnV3Engine implements AutoCloseable {
             throw new IOException("pdn v3 native WASM runtime unavailable (" + LOAD_ERROR + ")");
         }
         PdnModel model = PdnModel.read(pdnFile);
-        byte[] wasm = readAsset(context, WASM_ASSET);
+        byte[] aot = readAsset(context, AOT_ASSET);
         synchronized (NATIVE_LOCK) {
-            long h = nativeCreate(wasm);
+            long h = nativeCreate(aot);
             if (h == 0) {
-                throw new IOException("pdn.wasm init failed: " + safeLastError());
+                throw new IOException("pdn.aot init failed: " + safeLastError());
             }
             this.handle = h;
             this.maxPos = model.maxPos;
@@ -109,10 +108,18 @@ final class PdnV3Engine implements AutoCloseable {
                 int miss;
                 if (nativeHasFunction(h, "pdn_init_opt")) {
                     miss = nativeCall(h, "pdn_init_opt",
-                            new int[]{blobPtr, descPtr, model.tensorCount, icfgPtr, fcfgPtr, 0, 0});
+                            new int[]{blobPtr, descPtr, model.tensorCount, icfgPtr, fcfgPtr,
+                                    INT8_MODE, Q8_MASK});
                 } else {
                     miss = nativeCall(h, "pdn_init",
                             new int[]{blobPtr, descPtr, model.tensorCount, icfgPtr, fcfgPtr});
+                    if (miss == 0) {
+                        if (nativeHasFunction(h, "pdn_set_int8_mask")) {
+                            nativeCall(h, "pdn_set_int8_mask", new int[]{Q8_MASK});
+                        } else {
+                            throw new IOException("pdn.aot lacks int8 support (pdn_init_opt/pdn_set_int8_mask)");
+                        }
+                    }
                 }
                 if (miss != 0) {
                     String names = missingNames(h);
@@ -143,7 +150,7 @@ final class PdnV3Engine implements AutoCloseable {
     private String missingNames(long h) {
         StringBuilder sb = new StringBuilder();
         try {
-            int ptr = nativeCall(h, "pdn_missing", NO_ARGS);
+            int ptr = nativeCall(h, "pdn_missing", new int[0]);
             if (ptr > 0) {
                 sb.append(nativeReadString(h, ptr, 300));
             }
@@ -156,6 +163,7 @@ final class PdnV3Engine implements AutoCloseable {
     /**
      * Synthesizes one phoneme-id window (ids include the leading/trailing 0)
      * and returns the untrimmed 24 kHz float waveform for that window.
+     * Runs the complete window inside the native AOT engine in one JNI call.
      */
     synchronized float[] synthesize(int[] ids, float speed) {
         if (handle == 0) {
@@ -167,43 +175,12 @@ final class PdnV3Engine implements AutoCloseable {
         if (ids.length > maxPos) {
             throw new IllegalArgumentException("at most " + maxPos + " phoneme ids per call");
         }
-        byte[] idBytes = littleEndianInts(ids);
         synchronized (NATIVE_LOCK) {
             if (handle == 0) {
                 throw new IllegalStateException("PDN engine is closed");
             }
-            nativeWrite(handle, idsPtr, idBytes, 0, idBytes.length);
-
-            nativeCall(handle, "pdn_noise_mode", new int[]{0, seed++});
-            nativeCall(handle, "pdn_text", new int[]{idsPtr, ids.length, Float.floatToRawIntBits(speed)});
-            int total = nativeCall(handle, "pdn_dec_begin", NO_ARGS);
-            if (total < 0) {
-                throw new IllegalStateException("pdn_dec_begin returned " + total);
-            }
-            if (total == 0) {
-                return new float[0];
-            }
-            float[] wave = new float[total];
-            int done = 0;
-            int chunk = FIRST_CHUNK;
-            int[] stepArg = new int[1];
-            while (done < total) {
-                stepArg[0] = chunk;
-                int got = nativeCall(handle, "pdn_dec_step", stepArg);
-                chunk = NEXT_CHUNK;
-                if (got < done) {
-                    throw new IllegalStateException("pdn_dec_step went backwards: " + got + " < " + done);
-                }
-                if (got > total) {
-                    throw new IllegalStateException("pdn_dec_step overran buffer: " + got + " > " + total);
-                }
-                if (got > done) {
-                    int wavePtr = nativeCall(handle, "pdn_wave", NO_ARGS);
-                    nativeReadFloats(handle, wavePtr + 4 * done, wave, done, got - done);
-                    done = got;
-                }
-            }
-            return wave;
+            float[] wave = nativeSynthWindow(handle, idsPtr, ids, speed);
+            return wave != null ? wave : new float[0];
         }
     }
 

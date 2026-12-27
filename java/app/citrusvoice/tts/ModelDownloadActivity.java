@@ -109,7 +109,8 @@ public final class ModelDownloadActivity extends Activity {
                     section.setText("ONNX fp32 models (full precision, larger)");
                 } else {
                     section.setText("pdn v3 models (WebAssembly runtime)"
-                            + (PdnV3Engine.isRuntimeAvailable() ? "" : " — runtime missing"));
+                            + (PdnV3Engine.isRuntimeAvailable() ? ""
+                                    : " — runtime missing: " + PdnV3Engine.unavailableReason()));
                 }
                 section.setTextSize(13f);
                 section.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);

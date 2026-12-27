@@ -17,11 +17,12 @@ if (NOT DEFINED WAMR_BUILD_TARGET)
   set(WAMR_BUILD_TARGET "AARCH64")
 endif ()
 
-set(WAMR_BUILD_INTERP 1)
-set(WAMR_BUILD_FAST_INTERP 1)
+# AOT-only runtime: pdn.aot is compiled ahead of time by wamrc (see README.md).
+set(WAMR_BUILD_INTERP 0)
+set(WAMR_BUILD_FAST_INTERP 0)
 set(WAMR_BUILD_SIMD 1)
 set(WAMR_BUILD_WASM_SPEC2 1)
-set(WAMR_BUILD_AOT 0)
+set(WAMR_BUILD_AOT 1)
 set(WAMR_BUILD_JIT 0)
 set(WAMR_BUILD_FAST_JIT 0)
 set(WAMR_BUILD_LIBC_BUILTIN 0)
@@ -42,7 +43,10 @@ set(WAMR_DISABLE_WAKEUP_BLOCKING_OP 1)
 include(${WAMR_ROOT_DIR}/build-scripts/runtime_lib.cmake)
 
 add_library(pdnwasm SHARED pdn_rt.c pdn_jni.c ${WAMR_RUNTIME_LIB_SOURCE})
-target_link_libraries(pdnwasm m log)
+# --no-as-needed keeps DT_NEEDED for libc/libm/liblog even with empty stub
+# libraries (Android's linker resolves __errno_location, fmin, clock_gettime,
+# etc. only from DT_NEEDED libraries; AOT adds fmin/fmax/rint/trunc).
+target_link_libraries(pdnwasm "-Wl,--no-as-needed" c m log "-Wl,--as-needed")
 target_link_options(pdnwasm PRIVATE
   "-Wl,--gc-sections"
   "-Wl,--exclude-libs,ALL"
