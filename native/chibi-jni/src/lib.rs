@@ -418,7 +418,9 @@ fn synthesize_text(
 }
 
 unsafe fn handle_of(ptr: i64) -> Result<&'static Handle, String> {
-    if ptr <= 0 {
+    // Android arm64 uses top-byte-ignored tagged heap pointers (0xb4...),
+    // which are negative when interpreted as a signed jlong. Only 0 is invalid.
+    if ptr == 0 {
         return Err("invalid chibi handle".into());
     }
     Ok(&*(ptr as *const Handle))
@@ -497,7 +499,7 @@ pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeDestroy
     handle: i64,
 ) {
     if catch_unwind(AssertUnwindSafe(|| {
-        if handle > 0 {
+        if handle != 0 {
             drop(unsafe { Box::from_raw(handle as *mut Handle) });
         }
         set_error("");
