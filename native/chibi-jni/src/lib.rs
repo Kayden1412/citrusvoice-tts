@@ -25,21 +25,22 @@ type JString = *mut c_void;
 type JObjectArray = *mut c_void;
 type JFloatArray = *mut c_void;
 
-// Indices into JNI's JNINativeInterface_ table (from jni.h).
-const IDX_FIND_CLASS: usize = 2;
-const IDX_THROW_NEW: usize = 10;
-const IDX_DELETE_LOCAL_REF: usize = 19;
-const IDX_GET_STRING_LENGTH: usize = 160;
-const IDX_GET_STRING_CHARS: usize = 161;
-const IDX_RELEASE_STRING_CHARS: usize = 162;
-const IDX_NEW_STRING_UTF: usize = 163;
-const IDX_GET_ARRAY_LENGTH: usize = 167;
-const IDX_NEW_OBJECT_ARRAY: usize = 168;
-const IDX_SET_OBJECT_ARRAY_ELEMENT: usize = 170;
-const IDX_NEW_FLOAT_ARRAY: usize = 177;
-const IDX_GET_BYTE_ARRAY_REGION: usize = 196;
-const IDX_SET_FLOAT_ARRAY_REGION: usize = 209;
-const IDX_EXCEPTION_CHECK: usize = 224;
+// Indices into Android's JNINativeInterface_ table (platform jni.h has four
+// void* reserved slots before GetVersion, which NDK's jni.h omits).
+const IDX_FIND_CLASS: usize = 6;
+const IDX_THROW_NEW: usize = 14;
+const IDX_DELETE_LOCAL_REF: usize = 23;
+const IDX_GET_STRING_LENGTH: usize = 164;
+const IDX_GET_STRING_CHARS: usize = 165;
+const IDX_RELEASE_STRING_CHARS: usize = 166;
+const IDX_NEW_STRING_UTF: usize = 167;
+const IDX_GET_ARRAY_LENGTH: usize = 171;
+const IDX_NEW_OBJECT_ARRAY: usize = 172;
+const IDX_SET_OBJECT_ARRAY_ELEMENT: usize = 174;
+const IDX_NEW_FLOAT_ARRAY: usize = 181;
+const IDX_GET_BYTE_ARRAY_REGION: usize = 200;
+const IDX_SET_FLOAT_ARRAY_REGION: usize = 213;
+const IDX_EXCEPTION_CHECK: usize = 228;
 
 thread_local! {
     static LAST_ERROR: RefCell<String> = const { RefCell::new(String::new()) };
