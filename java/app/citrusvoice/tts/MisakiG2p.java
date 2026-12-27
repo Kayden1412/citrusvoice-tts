@@ -281,6 +281,18 @@ final class MisakiG2p {
         return true;
     }
 
+    /** Short ASCII acronym-like subtokens without vowels (e.g. tts, sdk, xml) can be spelled out. */
+    private static boolean isShortVowellessAscii(String w) {
+        if (w == null || w.length() < 2 || w.length() > 5 || !isAsciiLetters(w)) return false;
+        for (int i = 0; i < w.length(); i++) {
+            char lc = Character.toLowerCase(w.charAt(i));
+            if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private String stemS(String w, Float stress, Ctx ctx) {
         if (w.length() < 3 || !w.endsWith("s")) return null;
         String st;
@@ -962,7 +974,6 @@ final class MisakiG2p {
             List<String> w = t.subs;
             String[] ps = new String[w.size()];
             int left = 0, right = w.size();
-            boolean fallback = false;
             while (left < right) {
                 StringBuilder mergedSb = new StringBuilder();
                 for (int k = left; k < right; k++) mergedSb.append(w.get(k));
@@ -993,22 +1004,22 @@ final class MisakiG2p {
                         if (allJunk) {
                             ps[right] = "";
                         } else {
-                            fallback = true;
-                            break;
+                            String sub = w.get(right);
+                            if (isShortVowellessAscii(sub)) {
+                                String spelled = getNNP(sub);
+                                ps[right] = spelled != null ? spelled : "";
+                            } else {
+                                // No eSpeak fallback is bundled: skip just this unknown
+                                // subtoken and keep resolving the rest of the token.
+                                ps[right] = "";
+                            }
                         }
                     }
                     left = 0;
                 }
             }
-            if (fallback) {
-                // No eSpeak NG wasm module is bundled; mirror the reference behaviour
-                // when eSpeak is unavailable: unknown words are skipped.
-                t.ps = "";
-                ctx = nextContext(ctx, t.ps, String.join("", w));
-                ctx.nextIsWord = true;
-            } else {
-                t.ps = w.size() == 1 ? ps[0] : resolveGroup(w, ps);
-            }
+            String resolved = w.size() == 1 ? ps[0] : resolveGroup(w, ps);
+            t.ps = resolved != null ? resolved : "";
         }
         StringBuilder out = new StringBuilder();
         for (Tok t : toks) {
