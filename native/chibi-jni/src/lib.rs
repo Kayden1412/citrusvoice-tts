@@ -5,6 +5,7 @@
 //! are gated out on non-wasm32 targets. Java serializes all calls on one
 //! `ChibiEngine` instance, and every JNI function catches Rust panics so an
 //! unwind never crosses the FFI boundary.
+#![allow(unsafe_op_in_unsafe_fn)]
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -134,7 +135,9 @@ struct Handle {
     symbols: HashMap<String, usize>,
     sample_rate: f32,
     max_tokens: usize,
+    #[allow(dead_code)]
     tts_bytes: Vec<u8>,
+    #[allow(dead_code)]
     yomi_bytes: Vec<u8>,
 }
 

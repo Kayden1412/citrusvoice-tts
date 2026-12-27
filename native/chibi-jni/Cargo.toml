@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [lib]
+name = "chibi"
 crate-type = ["cdylib"]
 
 # Pinned to chibi-runtime commit 5108208f8384fe90f5bcc4cec58a6d9a9b08fb5d
