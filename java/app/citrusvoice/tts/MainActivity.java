@@ -74,6 +74,8 @@ public class MainActivity extends Activity {
 
     private static final String TEST_PHRASE =
             "Hello from CitrusVoice. This English voice is synthesized on your phone, even in airplane mode.";
+    private static final String TEST_PHRASE_JA =
+            "こんにちは、今日はいい天気ですね。東京へ行きたいです。";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -174,10 +176,21 @@ public class MainActivity extends Activity {
         testButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                speakTestPhrase();
+                speakTestPhrase(TEST_PHRASE, Locale.US);
             }
         });
         root.addView(testButton);
+
+        Button jaButton = new Button(this);
+        jaButton.setText("Speak Japanese test phrase");
+        jaButton.setAllCaps(false);
+        jaButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                speakTestPhrase(TEST_PHRASE_JA, Locale.JAPAN);
+            }
+        });
+        root.addView(jaButton);
 
         testStatusView = new TextView(this);
         testStatusView.setTextSize(13);
@@ -395,10 +408,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void speakTestPhrase() {
+    private void speakTestPhrase(final String phrase, final Locale locale) {
         if (testTts != null) {
-            testTts.setLanguage(Locale.US);
-            testTts.speak(TEST_PHRASE, TextToSpeech.QUEUE_FLUSH, null, "citrus-test");
+            testTts.setLanguage(locale);
+            testTts.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "citrus-test");
             return;
         }
         testPending = true;
@@ -406,11 +419,11 @@ public class MainActivity extends Activity {
             @Override
             public void onInit(int status) {
                 if (status == TextToSpeech.SUCCESS && testTts != null) {
-                    testTts.setLanguage(Locale.US);
+                    testTts.setLanguage(locale);
                     testTts.setSpeechRate(1.0f);
                     if (testPending) {
                         testPending = false;
-                        int result = testTts.speak(TEST_PHRASE, TextToSpeech.QUEUE_FLUSH,
+                        int result = testTts.speak(phrase, TextToSpeech.QUEUE_FLUSH,
                                 null, "citrus-test");
                         if (result != TextToSpeech.SUCCESS) {
                             Toast.makeText(MainActivity.this,
