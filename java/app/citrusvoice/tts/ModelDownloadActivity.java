@@ -20,7 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Pure Java Activity to select, download, verify, or remove public Apache-2.0
- * mesm-tts ONNX voices. Heart v3 is built into the APK and cannot be removed.
+ * mesm-tts ONNX voices. Heart v2f-lite is built into the APK and cannot be removed.
  */
 public final class ModelDownloadActivity extends Activity {
 
@@ -52,7 +52,7 @@ public final class ModelDownloadActivity extends Activity {
         statusText.setTextSize(14f);
         statusText.setPadding(0, dp(6), 0, dp(10));
         root.addView(statusText);
-        updateStatus("Heart v3 is built in and works offline. Extra voices are public ONNX files "
+        updateStatus("Heart v2f-lite is built in and works offline. Extra voices are public ONNX files "
                 + "from huggingface.co/mesmertech/mesm-tts (no token needed).");
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -136,7 +136,6 @@ public final class ModelDownloadActivity extends Activity {
                     if (busy) return;
                     if (installed) {
                         if (downloader.deleteVoice(spec)) {
-                            MesmVoices.bumpModelGeneration();
                             updateStatus("Removed " + spec.label + "."
                                     + (active ? " Active model reverted to " + MesmVoices.selected(this).label + "." : ""));
                         } else {
@@ -179,7 +178,6 @@ public final class ModelDownloadActivity extends Activity {
                 });
                 mainHandler.post(() -> {
                     busy = false;
-                    MesmVoices.bumpModelGeneration();
                     progressBar.setProgress(100);
                     updateStatus("Installed " + spec.label + ". Tap “Use this model” to switch.");
                     renderVoiceList();

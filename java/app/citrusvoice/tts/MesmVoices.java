@@ -382,7 +382,6 @@ final class MesmVoices {
         }
         context.getApplicationContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putString(KEY_SELECTED_VOICE, v.id).apply();
-        bumpModelGeneration();
         return true;
     }
 

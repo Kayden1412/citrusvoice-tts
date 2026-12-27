@@ -3,7 +3,7 @@
   "defaultLanguage": "English",
   "defaultLocale": "en-US",
   "defaultVoice": "heart-v2f-lite",
-  "integrationMode": "on-device-aar",
+  "integrationMode": "on-device-onnx",
   "aliases": [
     {
       "id": "alias-ereader",
