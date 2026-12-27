@@ -49,7 +49,7 @@
         <activity
             android:name=".ModelDownloadActivity"
             android:exported="false"
-            android:label="Download English Voices" />
+            android:label="Download Voices" />
 
         <service
             android:name=".CitrusTtsService"

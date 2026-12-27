@@ -92,6 +92,8 @@ public class CitrusTtsService extends TextToSpeechService {
     private String backendPackage;
     private MesmEngine mesmEngine;
     private boolean mesmInitAttempted;
+    private ChibiEngine chibiEngine;
+    private boolean chibiInitAttempted;
     private Thread mesmPrewarmThread;
     private volatile boolean destroyed;
     /** Per-utterance generation tokens: only the currently active utterance can be cancelled. */
@@ -187,6 +189,13 @@ public class CitrusTtsService extends TextToSpeechService {
                 } catch (Throwable ignored) {
                 }
                 mesmEngine = null;
+            }
+            if (chibiEngine != null) {
+                try {
+                    chibiEngine.close();
+                } catch (Throwable ignored) {
+                }
+                chibiEngine = null;
             }
         }
         if (prewarm != null && prewarm != Thread.currentThread()) {
@@ -349,6 +358,10 @@ public class CitrusTtsService extends TextToSpeechService {
             voices.add(new Voice(spec.id, Locale.US, Voice.QUALITY_HIGH,
                     Voice.LATENCY_VERY_LOW, false, Collections.<String>emptySet()));
         }
+        if (ChibiEngine.isRuntimeAvailable()) {
+            voices.add(new Voice(ChibiEngine.VOICE_ID, Locale.JAPAN, Voice.QUALITY_HIGH,
+                    Voice.LATENCY_VERY_LOW, false, Collections.<String>emptySet()));
+        }
         for (Object[] entry : BACKEND_VOICES) {
             voices.add(new Voice((String) entry[0], (Locale) entry[1], Voice.QUALITY_HIGH,
                     Voice.LATENCY_VERY_LOW, false, Collections.<String>emptySet()));
@@ -360,6 +373,10 @@ public class CitrusTtsService extends TextToSpeechService {
     public int onIsValidVoiceName(String voiceName) {
         if (voiceName == null) {
             return TextToSpeech.ERROR;
+        }
+        if (ChibiEngine.isRuntimeAvailable()
+                && voiceName.equalsIgnoreCase(ChibiEngine.VOICE_ID)) {
+            return TextToSpeech.SUCCESS;
         }
         for (MesmVoices.Voice spec : MesmVoices.catalog(this)) {
             if (voiceName.equalsIgnoreCase(spec.id)) {
@@ -385,6 +402,9 @@ public class CitrusTtsService extends TextToSpeechService {
         String iso = normalizeLanguage(lang);
         if (iso == null || "en".equals(iso)) {
             return MesmVoices.selected(this).id;
+        }
+        if ("ja".equals(iso) && ChibiEngine.isReady(this)) {
+            return ChibiEngine.VOICE_ID;
         }
         String defaultForBackend = "louis";
         for (Object[] entry : BACKEND_VOICES) {
@@ -429,6 +449,25 @@ public class CitrusTtsService extends TextToSpeechService {
             }
         }
         return mesmEngine;
+    }
+
+    /** Must be called while holding synthesisLock. */
+    private ChibiEngine getChibiEngine() {
+        if (destroyed) {
+            return null;
+        }
+        if (!chibiInitAttempted) {
+            chibiInitAttempted = true;
+            try {
+                chibiEngine = new ChibiEngine(this);
+            } catch (Throwable t) {
+                Log.w(TAG, "chibi-tts engine unavailable, using backend TTS", t);
+                lastMesmIssue = "chibi engine init failed: " + describeError(t);
+                setStatus("chibi-tts " + lastMesmIssue);
+                chibiEngine = null;
+            }
+        }
+        return chibiEngine;
     }
 
     /**
@@ -584,6 +623,144 @@ public class CitrusTtsService extends TextToSpeechService {
                 + (lastCaller != null ? " [" + lastCaller + "]" : ""));
     }
 
+    /** Streams Japanese chibi-tts sentences through the TTS callback as PCM16. */
+    private boolean streamChibi(ChibiEngine engine, String text, float speed,
+                                SynthesisCallback callback, long startedAt, long seq) {
+        final int[] maxChunkHolder = {0};
+        final byte[][] pcmHolder = {null};
+        final long[] totalSamples = {0L};
+        final boolean[] completed = {false};
+        final boolean[] audioFailed = {false};
+        ChibiEngine.AudioConsumer consumer = new ChibiEngine.AudioConsumer() {
+            private boolean started;
+
+            @Override
+            public boolean isCancelled() {
+                return isNormalCancel(callback, seq);
+            }
+
+            @Override
+            public boolean onChunk(float[] samples, int offset, int count, boolean isLast) {
+                if (isCancelled()) {
+                    return false;
+                }
+                if (!started) {
+                    int startRes = callback.start(
+                            MesmAudio.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1);
+                    if (startRes != TextToSpeech.SUCCESS) {
+                        if (!isCancelled()) {
+                            audioFailed[0] = true;
+                            Log.w(TAG, "chibi-tts: callback.start failed (" + startRes + ")");
+                            setStatus("chibi-tts: audio callback start failed (" + startRes + ")");
+                            callback.error();
+                        }
+                        return false;
+                    }
+                    started = true;
+                    int rawMax = callback.getMaxBufferSize();
+                    int chunk = rawMax < 2 ? 4096 : (rawMax & ~1);
+                    maxChunkHolder[0] = chunk < 2 ? 4096 : chunk;
+                    pcmHolder[0] = new byte[maxChunkHolder[0]];
+                }
+                int maxChunk = maxChunkHolder[0];
+                byte[] pcm = pcmHolder[0];
+                int at = 0;
+                while (at < count) {
+                    if (isCancelled()) {
+                        return false;
+                    }
+                    int n = Math.min(maxChunk / 2, count - at);
+                    MesmAudio.toPcm16(samples, offset + at, pcm, 0, n);
+                    int res = callback.audioAvailable(pcm, 0, n * 2);
+                    if (res != TextToSpeech.SUCCESS) {
+                        if (!isCancelled()) {
+                            audioFailed[0] = true;
+                            Log.w(TAG, "chibi-tts: audioAvailable failed (" + res + ")");
+                            setStatus("chibi-tts: audioAvailable failed (" + res + ")");
+                            callback.error();
+                        }
+                        return false;
+                    }
+                    totalSamples[0] += n;
+                    at += n;
+                }
+                if (isLast) {
+                    if (isCancelled()) {
+                        return false;
+                    }
+                    completed[0] = true;
+                    callback.done();
+                    return false;
+                }
+                return true;
+            }
+        };
+        try {
+            engine.synthesizeStream(text, speed, 0, consumer);
+        } catch (Throwable t) {
+            if (completed[0]) {
+                logChibiOk(totalSamples[0], startedAt);
+                return true;
+            }
+            if (audioFailed[0]) {
+                return true;
+            }
+            if (isNormalCancel(callback, seq)) {
+                logCancelled(ChibiEngine.VOICE_ID, totalSamples[0]);
+                return true;
+            }
+            if (totalSamples[0] > 0) {
+                lastMesmIssue = "chibi-tts stream failed after " + (totalSamples[0] / 24000.0)
+                        + " s: " + describeError(t);
+                setStatus("chibi-tts " + lastMesmIssue);
+                Log.w(TAG, lastMesmIssue, t);
+                callback.done();
+                return true;
+            }
+            throw t;
+        }
+        if (audioFailed[0]) {
+            return true;
+        }
+        if (totalSamples[0] > 0) {
+            if (!completed[0] && isNormalCancel(callback, seq)) {
+                logCancelled(ChibiEngine.VOICE_ID, totalSamples[0]);
+                return true;
+            }
+            if (!completed[0]) {
+                completed[0] = true;
+                callback.done();
+            }
+            logChibiOk(totalSamples[0], startedAt);
+            return true;
+        }
+        if (isNormalCancel(callback, seq)) {
+            logCancelled(ChibiEngine.VOICE_ID, 0L);
+            return true;
+        }
+        return false;
+    }
+
+    private void logChibiOk(long samples, long startedAt) {
+        long ms = System.currentTimeMillis() - startedAt;
+        String bench = "";
+        ChibiEngine engine = chibiEngine;
+        if (engine != null) {
+            long synthMs = engine.lastSynthMs();
+            long audioSamples = engine.lastSynthSamples();
+            if (synthMs > 0 && audioSamples > 0) {
+                double audioMs = audioSamples / 24.0;
+                bench = String.format(java.util.Locale.US,
+                        " | synth %d ms / %.2fx RT (init %d ms)",
+                        synthMs, synthMs / audioMs, engine.lastInitMs());
+            }
+        }
+        setStatus("chibi-tts OK: voice " + ChibiEngine.VOICE_ID + ", "
+                + String.format(java.util.Locale.US, "%.1f", samples / 24000.0)
+                + " s audio in " + ms + " ms" + bench
+                + (lastCaller != null ? " [" + lastCaller + "]" : ""));
+    }
+
     private void logCancelled(String voiceId, long samples) {
         if (samples <= 0) {
             setStatus("mesm-tts: cancelled before audio was emitted (" + voiceId + ")");
@@ -641,7 +818,11 @@ public class CitrusTtsService extends TextToSpeechService {
         }
         String desiredVoice;
         boolean english = "en".equalsIgnoreCase(targetLocale.getLanguage());
-        if (alias != null && alias.voice != null && !alias.voice.isEmpty()) {
+        boolean japanese = "ja".equalsIgnoreCase(targetLocale.getLanguage());
+        if (japanese && ChibiEngine.isReady(this)
+                && (alias == null || alias.voice == null || alias.voice.isEmpty())) {
+            desiredVoice = ChibiEngine.VOICE_ID;
+        } else if (alias != null && alias.voice != null && !alias.voice.isEmpty()) {
             // Explicit per-app alias wins over the global model selection.
             desiredVoice = alias.voice;
         } else if (english) {
@@ -673,9 +854,31 @@ public class CitrusTtsService extends TextToSpeechService {
         synchronized (synthesisLock) {
             activeUtteranceSeq.set(seq);
             try {
-            // English speech is synthesized fully on-device with mesm-tts.
-            // Non-English aliases keep routing to the device's installed TTS backend.
-            if (english) {
+            // English speech is synthesized on-device with mesm-tts; Japanese
+            // uses chibi-tts when libchibi.so and its models are installed.
+            // Other languages keep routing to the device's installed TTS backend.
+            if (japanese && ChibiEngine.isReady(this)
+                    && ChibiEngine.VOICE_ID.equalsIgnoreCase(desiredVoice)) {
+                ChibiEngine chibi = getChibiEngine();
+                if (chibi != null) {
+                    long t0 = System.currentTimeMillis();
+                    try {
+                        setStatus("chibi-tts: synthesizing Japanese…");
+                        if (streamChibi(chibi, text, speed, callback, t0, seq)) {
+                            return;
+                        }
+                        lastMesmIssue = "returned empty audio";
+                        setStatus("chibi-tts " + lastMesmIssue + "; trying backend TTS");
+                    } catch (Throwable t) {
+                        if (isNormalCancel(callback, seq)) {
+                            return;
+                        }
+                        lastMesmIssue = "synthesis failed: " + describeError(t);
+                        setStatus("chibi-tts " + lastMesmIssue + "; trying backend TTS");
+                        Log.w(TAG, "chibi-tts synthesis failed; trying backend TTS", t);
+                    }
+                }
+            } else if (english) {
                 MesmEngine engine = getMesmEngine();
                 if (engine != null) {
                     long t0 = System.currentTimeMillis();

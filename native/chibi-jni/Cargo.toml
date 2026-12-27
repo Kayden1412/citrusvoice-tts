@@ -1,0 +1,23 @@
+[package]
+name = "chibi-jni"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+# Pinned to chibi-runtime commit 5108208f8384fe90f5bcc4cec58a6d9a9b08fb5d
+# (Rust 1.95.0). On non-wasm32 targets the web/wasm-bindgen modules are gated
+# out with #[cfg(target_arch = "wasm32")], so no JS glue is linked here.
+[dependencies]
+chibi-core = { git = "https://github.com/simulacra-inc/chibi-runtime", rev = "5108208f8384fe90f5bcc4cec58a6d9a9b08fb5d" }
+chibi-tts = { git = "https://github.com/simulacra-inc/chibi-runtime", rev = "5108208f8384fe90f5bcc4cec58a6d9a9b08fb5d" }
+chibi-yomi = { git = "https://github.com/simulacra-inc/chibi-runtime", rev = "5108208f8384fe90f5bcc4cec58a6d9a9b08fb5d" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"
+strip = "symbols"

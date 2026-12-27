@@ -1,0 +1,86 @@
+name: Build libchibi.so (arm64-v8a)
+
+# Builds native/chibi-jni with Rust 1.95.0 + Android NDK r27c for
+# aarch64-linux-android. Cargo is never needed on the phone or in build-apk.sh;
+# the resulting libchibi.so is downloaded from this workflow's artifact and
+# placed in jniLibs/arm64-v8a/ (or committed back by this workflow).
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'native/chibi-jni/**'
+      - '.github/workflows/build-chibi.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.95.0 with Android target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: aarch64-linux-android
+
+      - name: Install Android NDK r27c
+        uses: android-ndk/setup-ndk@v2
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+
+      - name: Build libchibi.so (aarch64-linux-android)
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          CC_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          AR_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          RANLIB_aarch64_linux_android: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 -C target-feature=+neon"
+        run: |
+          cargo build --release --target aarch64-linux-android \
+            --manifest-path native/chibi-jni/Cargo.toml --locked || \
+          cargo build --release --target aarch64-linux-android \
+            --manifest-path native/chibi-jni/Cargo.toml
+          mkdir -p jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/libchibi.so jniLibs/arm64-v8a/libchibi.so
+          "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" \
+            jniLibs/arm64-v8a/libchibi.so
+
+      - name: Verify ELF dependencies and page alignment
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          SO=jniLibs/arm64-v8a/libchibi.so
+          "${READELF}" -d "${SO}" | grep NEEDED
+          "${READELF}" -l "${SO}" | grep -A1 LOAD
+          "${READELF}" -d "${SO}" | grep NEEDED | sed -E 's/.*\[(.*)\]/\1/' | while read -r lib; do
+            case "$lib" in
+              libc.so|libm.so|libdl.so|liblog.so) ;;
+              *) echo "Unexpected DT_NEEDED: $lib" >&2; exit 1 ;;
+            esac
+          done
+          "${READELF}" -l "${SO}" | grep -q '0x4000$' || { echo "LOAD alignment is not 16 KiB" >&2; exit 1; }
+
+      - name: Upload libchibi.so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libchibi-arm64-v8a
+          path: jniLibs/arm64-v8a/libchibi.so
+          if-no-files-found: error
+
+      - name: Commit libchibi.so back to the repository
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push')
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add jniLibs/arm64-v8a/libchibi.so
+          if ! git diff --cached --quiet; then
+            git commit -m "Build libchibi.so for arm64-v8a via GitHub Actions"
+            git push
+          fi

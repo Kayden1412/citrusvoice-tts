@@ -66,6 +66,39 @@ final class MesmModelDownloader {
         return target;
     }
 
+    /** Chibi Japanese model files live under filesDir/mesm-models/chibi/. */
+    File resolveSafeChibiFile(String name) throws IOException {
+        if (name == null || name.isEmpty() || name.contains("..") || name.contains("/") || name.contains("\\")) {
+            throw new IOException("Invalid chibi file name: " + name);
+        }
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (!lower.endsWith(".gguf") && !lower.endsWith(".tsv")) {
+            throw new IOException("Unsupported chibi file type: " + name);
+        }
+        File dir = new File(modelRoot, "chibi");
+        File target = new File(dir, name);
+        String rootCanonical = dir.getCanonicalPath() + File.separator;
+        if (!target.getCanonicalPath().startsWith(rootCanonical)) {
+            throw new IOException("Path escapes chibi model storage directory");
+        }
+        return target;
+    }
+
+    /** Downloads a pinned Hugging Face file (e.g. simulacra-inc/chibi-tts) into chibi/. */
+    File downloadPinnedFile(String repo, String revision, String remotePath, String localName,
+                            String label, String expectedSha256,
+                            AtomicBoolean cancelled, ProgressListener listener) throws IOException {
+        if (!repo.matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+                || !revision.matches("[0-9a-f]{40}")
+                || !remotePath.matches("[A-Za-z0-9_./-]+")
+                || remotePath.contains("..")) {
+            throw new IOException("Invalid pinned repository, revision or path");
+        }
+        File dest = resolveSafeChibiFile(localName);
+        URL url = new URL("https://huggingface.co/" + repo + "/resolve/" + revision + "/" + remotePath);
+        return downloadTo(url, "/", dest, label, expectedSha256, cancelled, listener);
+    }
+
     /** Only huggingface.co and its HF / LFS CDN subdomains over HTTPS. */
     private static boolean isAllowedHfHost(String host) {
         if (host == null) {
@@ -76,10 +109,10 @@ final class MesmModelDownloader {
                 || h.equals("hf.co") || h.endsWith(".hf.co");
     }
 
-    private static void validateInitialUrl(URL url) throws IOException {
+    private static void validateInitialUrl(URL url, String allowedPrefix) throws IOException {
         if (!"https".equalsIgnoreCase(url.getProtocol())
                 || !ALLOWED_HOST.equalsIgnoreCase(url.getHost())
-                || !url.getPath().startsWith(ALLOWED_PREFIX)) {
+                || !url.getPath().startsWith(allowedPrefix)) {
             throw new IOException("Disallowed download URL");
         }
     }
@@ -119,8 +152,8 @@ final class MesmModelDownloader {
     }
 
     /** Opens a connection following at most MAX_REDIRECTS validated HTTPS redirects. */
-    private static HttpURLConnection openValidated(URL initial, long resumeFrom) throws IOException {
-        validateInitialUrl(initial);
+    private static HttpURLConnection openValidated(URL initial, String allowedPrefix, long resumeFrom) throws IOException {
+        validateInitialUrl(initial, allowedPrefix);
         URL current = initial;
         for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
             HttpURLConnection conn = (HttpURLConnection) current.openConnection();
@@ -166,13 +199,24 @@ final class MesmModelDownloader {
             dest.delete();
         }
 
-        URL url = new URL(BASE_URL + repoPath);
+        return downloadTo(new URL(BASE_URL + repoPath), ALLOWED_PREFIX, dest, label,
+                expectedSha256, cancelled, listener);
+    }
+
+    private File downloadTo(URL url, String allowedPrefix, File dest, String label,
+                            String expectedSha256, AtomicBoolean cancelled,
+                            ProgressListener listener) throws IOException {
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
         File part = new File(dest.getPath() + ".part");
         long existing = part.isFile() ? part.length() : 0L;
         boolean rangeRetryDone = false;
 
         while (true) {
-            HttpURLConnection conn = openValidated(url, existing);
+            HttpURLConnection conn = openValidated(url, allowedPrefix, existing);
             int code = conn.getResponseCode();
             if (code == 416 && existing > 0 && !rangeRetryDone) {
                 // Stale .part from a previous version of the model: drop it and restart from byte 0.

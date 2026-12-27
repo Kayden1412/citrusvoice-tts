@@ -47,7 +47,7 @@ public final class ModelDownloadActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("Switch mesm-tts English Model");
+        title.setText("Switch mesm-tts English Model / Japanese chibi-tts");
         title.setTextSize(20f);
         root.addView(title);
 
@@ -179,6 +179,100 @@ public final class ModelDownloadActivity extends Activity {
             }
             listLayout.addView(row);
         }
+
+        // Japanese chibi-tts + chibi-yomi bundle (downloaded on demand, never bundled in the APK).
+        TextView jaSection = new TextView(this);
+        jaSection.setText("chibi-tts (Japanese)"
+                + (ChibiEngine.isRuntimeAvailable() ? " — on-device native runtime"
+                        : " — runtime missing: " + ChibiEngine.unavailableReason()));
+        jaSection.setTextSize(13f);
+        jaSection.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        jaSection.setTextColor(0xFF5F6368);
+        jaSection.setPadding(0, dp(14), 0, dp(2));
+        listLayout.addView(jaSection);
+
+        boolean jaInstalled = ChibiModels.areInstalled(this);
+        boolean jaRuntimeOk = ChibiEngine.isRuntimeAvailable();
+        LinearLayout jaRow = new LinearLayout(this);
+        jaRow.setOrientation(LinearLayout.VERTICAL);
+        jaRow.setPadding(0, dp(8), 0, dp(8));
+
+        TextView jaLabel = new TextView(this);
+        String jaMb = String.format(Locale.US, "%.1f MB", ChibiModels.TOTAL_BYTES / 1_000_000.0);
+        String jaState = !jaRuntimeOk ? " (unavailable: runtime missing)"
+                : jaInstalled ? " (installed — used for ja* requests)" : "";
+        jaLabel.setText("chibi-tts int4 + chibi-yomi int4 + words.tsv  •  "
+                + jaMb + jaState);
+        jaLabel.setTextSize(14f);
+        if (!jaRuntimeOk) {
+            jaLabel.setTextColor(0xFF80868B);
+        }
+        jaRow.addView(jaLabel);
+
+        LinearLayout jaActions = new LinearLayout(this);
+        jaActions.setOrientation(LinearLayout.HORIZONTAL);
+        jaActions.setGravity(Gravity.START);
+        LinearLayout.LayoutParams jaActionsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        jaActionsLp.topMargin = dp(4);
+        jaRow.addView(jaActions, jaActionsLp);
+
+        Button jaAction = new Button(this);
+        jaAction.setText(jaInstalled ? "Remove Japanese models"
+                : (jaRuntimeOk ? "Download Japanese models" : "Unavailable"));
+        jaAction.setAllCaps(false);
+        jaAction.setEnabled(!busy && (jaInstalled || jaRuntimeOk));
+        jaAction.setOnClickListener(v -> {
+            if (busy) return;
+            if (jaInstalled) {
+                if (ChibiModels.deleteAll(this)) {
+                    updateStatus("Removed chibi-tts Japanese models. English voices are untouched.");
+                } else {
+                    updateStatus("Could not remove chibi-tts Japanese models.");
+                }
+                renderVoiceList();
+            } else {
+                startChibiDownload();
+            }
+        });
+        jaActions.addView(jaAction, buttonLp());
+        listLayout.addView(jaRow);
+    }
+
+    private void startChibiDownload() {
+        if (busy) return;
+        busy = true;
+        cancelled.set(false);
+        progressBar.setProgress(0);
+        updateStatus("Downloading chibi-tts + chibi-yomi Japanese models…");
+        renderVoiceList();
+
+        executor.execute(() -> {
+            try {
+                ChibiModels.downloadAll(downloader, cancelled, (label, read, total) -> {
+                    int pct = total > 0 ? (int) Math.min(100, (read * 100L) / total) : 0;
+                    mainHandler.post(() -> {
+                        progressBar.setProgress(pct);
+                        updateStatus(label + ": " + pct + "% (SHA-256 verified on completion)");
+                    });
+                });
+                mainHandler.post(() -> {
+                    busy = false;
+                    progressBar.setProgress(100);
+                    updateStatus("Installed chibi-tts Japanese models. Japanese (ja*) requests now use "
+                            + ChibiEngine.VOICE_ID + " on-device.");
+                    renderVoiceList();
+                });
+            } catch (IOException e) {
+                mainHandler.post(() -> {
+                    busy = false;
+                    boolean wasCancelled = cancelled.get();
+                    updateStatus(wasCancelled ? "Download cancelled. Tap Download to resume."
+                            : "Download error: " + e.getMessage());
+                    renderVoiceList();
+                });
+            }
+        });
     }
 
     private LinearLayout.LayoutParams buttonLp() {
