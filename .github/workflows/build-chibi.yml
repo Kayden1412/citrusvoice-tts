@@ -37,13 +37,14 @@ jobs:
 
       - name: Build libchibi.so (aarch64-linux-android)
         env:
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ runner.temp }}/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_AR: ${{ runner.temp }}/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RANLIB: ${{ runner.temp }}/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib
           CC_aarch64_linux_android: ${{ runner.temp }}/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
           AR_aarch64_linux_android: ${{ runner.temp }}/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar
           RANLIB_aarch64_linux_android: ${{ runner.temp }}/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 -C target-feature=+neon"
         run: |
-          cargo build --release --target aarch64-linux-android \
-            --manifest-path native/chibi-jni/Cargo.toml --locked || \
           cargo build --release --target aarch64-linux-android \
             --manifest-path native/chibi-jni/Cargo.toml
           mkdir -p jniLibs/arm64-v8a
