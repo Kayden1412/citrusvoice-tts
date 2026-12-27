@@ -420,7 +420,7 @@ unsafe fn handle_of(ptr: i64) -> Result<&'static Handle, String> {
     Ok(&*(ptr as *const Handle))
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeCreate(
     env: JniEnv,
     _class: JObject,
@@ -452,7 +452,7 @@ pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeCreate(
 
 /// Variant taking app-private file paths, so large GGUF files never need to be
 /// copied into the Java heap.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeCreateFromPaths(
     env: JniEnv,
     _class: JObject,
@@ -486,7 +486,7 @@ pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeCreateF
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeDestroy(
     env: JniEnv,
     _class: JObject,
@@ -504,7 +504,7 @@ pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeDestroy
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeVoiceNames(
     env: JniEnv,
     _class: JObject,
@@ -548,7 +548,7 @@ pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeVoiceNa
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeSampleRate(
     env: JniEnv,
     _class: JObject,
@@ -569,7 +569,7 @@ pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeSampleR
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeSynthesize(
     env: JniEnv,
     _class: JObject,
@@ -619,7 +619,7 @@ pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeSynthes
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_app_citrusvoice_tts_ChibiEngine_nativeLastError(
     env: JniEnv,
     _class: JObject,
